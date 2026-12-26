@@ -29,8 +29,10 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded, then run: piped, a failed download is an empty script that exits 0.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -45,8 +47,8 @@ jobs:
         #
         #  1. cyrius.lock's FORMAT depends on the resolution mode. Tag resolution
         #     (CI) writes `commit <sha> <name> <url> <tag>` header lines and a
-        #     different hash ordering; path overrides (local) write only file
-        #     hashes. A plain `git diff --exit-code cyrius.lock` compares two
+        #     different hash ordering; path overrides (local), before 6.7.6, wrote
+        #     only file hashes. A plain `git diff --exit-code cyrius.lock` compares two
         #     structurally different files and fails unconditionally — tried,
         #     broke the build, reverted.
         #  2. Most of lib/ is the STDLIB subset vendored from the cyrius
@@ -89,18 +91,17 @@ jobs:
           if bad:
               print("::error::Dep bundles do not match the pinned tags:", file=sys.stderr)
               print("\n".join(bad), file=sys.stderr)
-              # Two causes, and the message used to assert only the second — which
-              # cost a debugging cycle in 3.0.18, where the real cause was (1) and
-              # the operator was sent looking for an override that did not exist.
-              # Order matters: (1) is the common one and the cheap one to check.
+              # The message once named a local `path` override as the cause, which
+              # cost a debugging cycle in 3.0.18: the lock was stale. Since cyrius
+              # 6.7.6 a default build cannot vendor an override at all.
               print("", file=sys.stderr)
               print("Most likely: the LOCK IS STALE. A `tag` in cyrius.cyml was bumped without", file=sys.stderr)
               print("re-running `cyrius deps`, so cyrius.lock still records the previous release.", file=sys.stderr)
               print("Check: does the `commit ... <dep> ... <tag>` line in cyrius.lock name the same", file=sys.stderr)
               print("version as its [deps.<dep>] tag? If not, run `cyrius deps` and commit the lock.", file=sys.stderr)
               print("", file=sys.stderr)
-              print("Otherwise: a local 'path = \"../<dep>\"' override vendored something the tag does", file=sys.stderr)
-              print("not. Tag the sibling (and bump the pin), or re-resolve without the override.", file=sys.stderr)
+              print("Otherwise: a tag was moved after the lock was written, or lib/ was edited by hand.", file=sys.stderr)
+              print("Find out which before you commit a new lock.", file=sys.stderr)
               sys.exit(1)
           print(f"{len(resolved)} dep bundle(s) match their pinned tags")
 
@@ -178,7 +179,7 @@ jobs:
         # The only coverage src/main.cyr has, and the only check that a payload on the
         # default path really has a filter: every .tcyr assertion stayed green through
         # kavach 3.14.3, whose spec dropped it. Run against both binaries, the --dce one
-        # being what release.yml ships. After the suite, whose /tmp paths are fixed.
+        # being what release.yml ships.
         #
         # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor, which
         # both backends need, hence the sysctl. Where it does not exist, nothing is lost.

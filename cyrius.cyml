@@ -5,7 +5,7 @@ description = "Stiva — OCI container runtime: image management, container life
 license = "GPL-3.0-or-later"
 repository = "https://github.com/MacCracken/stiva"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -120,28 +120,28 @@ stdlib = [
 [deps.sigil]
 git = "https://github.com/MacCracken/sigil.git"
 # path = "../sigil"   # see "Local dep development" above
-tag = "3.13.15"
+tag = "3.14.9"
 modules = ["dist/sigil.cyr"]
 
 # Structured tracing (libro's transitive).
 [deps.sakshi]
 git = "https://github.com/MacCracken/sakshi.git"
 # path = "../sakshi"   # see "Local dep development" above
-tag = "2.5.10"
+tag = "2.7.1"
 modules = ["dist/sakshi.cyr"]
 
 # Audit-chain crypto tools (bote's + nein's transitive).
 [deps.libro]
 git = "https://github.com/MacCracken/libro.git"
 # path = "../libro"   # see "Local dep development" above
-tag = "2.11.3"
+tag = "2.15.0"
 modules = ["dist/libro.cyr"]
 
 # Job queue, heartbeat FSM, pub/sub — fleet / health / ansamblu / container.
 [deps.majra]
 git = "https://github.com/MacCracken/majra.git"
 # path = "../majra"   # see "Local dep development" above
-tag = "2.13.0"
+tag = "2.13.1"
 modules = ["dist/majra.cyr"]
 
 # MCP core (JSON-RPC 2.0, tool registry, structured output) — mcp. `bote-core`
@@ -156,14 +156,14 @@ modules = ["dist/majra.cyr"]
 [deps.bote-core]
 git = "https://github.com/MacCracken/bote.git"
 # path = "../bote"   # see "Local dep development" above
-tag = "3.8.15"
+tag = "3.9.0"
 modules = ["dist/bote-core.cyr"]
 
 # nftables firewall, NAT, port mapping — network/nat + network/manager.
 [deps.nein]
 git = "https://github.com/MacCracken/nein.git"
 # path = "../nein"   # see "Local dep development" above
-tag = "1.9.1"
+tag = "1.9.4"
 modules = ["dist/nein.cyr"]
 
 # Sandbox isolation — runtime + container (Sandbox, SandboxPolicy/Config,
@@ -171,7 +171,7 @@ modules = ["dist/nein.cyr"]
 [deps.kavach]
 git = "https://github.com/MacCracken/kavach.git"
 # path = "../kavach"   # see "Local dep development" above
-tag = "3.14.5"
+tag = "3.14.10"
 modules = ["dist/kavach.cyr"]
 
 # ── samay + ai-hwaccel — required ─────────────
@@ -181,7 +181,7 @@ modules = ["dist/kavach.cyr"]
 [deps.samay]
 git = "https://github.com/MacCracken/samay.git"
 # path = "../samay"   # see "Local dep development" above
-tag = "1.5.1"
+tag = "1.5.2"
 modules = ["dist/samay.cyr"]
 
 # Accelerator inventory + requirement matching (roadmap §I). Owns the bare
@@ -189,10 +189,13 @@ modules = ["dist/samay.cyr"]
 # kavach 3.8.2 to resolve the last-def-wins collision (both enums start at 0,
 # so `backend_name(Backend.OCI)` silently returned "intel-npu"). `path_exists`
 # also collides but is benign — identical 1/0 semantics.
+#
+# ⚠ Not 2.6.0. It adds a `_hex_digit` that reads a digit, patra's writes one, and
+# every call in a build binds one definition. See the roadmap's upstream section.
 [deps.ai-hwaccel]
 git = "https://github.com/MacCracken/ai-hwaccel.git"
 # path = "../ai-hwaccel"   # see "Local dep development" above
-tag = "2.5.6"
+tag = "2.5.7"
 modules = ["dist/ai-hwaccel.cyr"]
 
 # ── Local dep development ────────────────────────────────
@@ -211,12 +214,12 @@ modules = ["dist/ai-hwaccel.cyr"]
 # When the dep change is ready, tag and release it, then bump the `tag` here.
 
 # CLI / argument parsing (getopt-long + verb dispatch) — src/main.cyr registers
-# stiva's 35 subcommands as cmdit verbs instead of hand-rolling argv parsing.
+# stiva's subcommands as cmdit verbs instead of hand-rolling argv parsing.
 # 1.2.0 adds the verb-table accessors + cmdit_completions that `stiva
 # completions` is built on: without them the completion script would have to be
 # a hand-kept list, drifting from the verbs the moment one is added.
 [deps.cmdit]
 git = "https://github.com/MacCracken/cmdit.git"
 # path = "../cmdit"   # see "Local dep development" above
-tag = "1.5.0"
+tag = "1.5.3"
 modules = ["dist/cmdit.cyr"]

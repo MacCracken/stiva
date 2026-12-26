@@ -565,9 +565,8 @@ fn _cv_wrap_quote(s) {
 }
 
 # ══ docker-compose YAML → stiva compose TOML ═════════════════════
-# Oracle: rust-old/src/convert.rs:11-175. Built on bayan's YAML parser
-# (lib/bayan.cyr:4275-5150), which emits into the SAME JTAG_*-tagged
-# value graph as its JSON parser — exactly the "YAML parser + Value
+# Oracle: rust-old/src/convert.rs:11-175. Built on bayan's YAML parser,
+# which emits into the SAME JTAG_*-tagged value graph as its JSON parser — exactly the "YAML parser + Value
 # model" pair this conversion waited on until bayan 1.2.0 landed it
 # (roadmap §G; CHANGELOG 3.0.6).
 #

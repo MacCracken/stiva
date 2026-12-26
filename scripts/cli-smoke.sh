@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # stiva CLI smoke tests — the only coverage src/main.cyr can have.
 #
-# main.cyr ends in `var exit_code = main(); syscall(60, exit_code);`, so it
+# main.cyr calls its own main() and exits with the result, so it
 # cannot be included in a .tcyr unit: any test file that included it would run
 # the CLI and exit before reaching its own assertions. Every other module is
 # covered by `cyrius test tests/`; the CLI handlers are covered here or not at
@@ -25,7 +25,15 @@ STIVA="$(cd "$(dirname "$STIVA")" && pwd)/$(basename "$STIVA")"
 ROOT="$(mktemp -d)"
 WORK="$(mktemp -d)"
 export STIVA_ROOT="$ROOT"
-trap 'rm -rf "$ROOT" "$WORK"' EXIT
+ODD=""
+# As root every container that is left in a data root has its overlay mounted.
+drop_root () {
+    local m
+    for m in "$1"/containers/*/merged; do umount "$m" 2>/dev/null; done
+    rm -rf "$1"
+}
+cleanup () { drop_root "$ROOT"; rm -rf "$WORK" ${ODD:+"$ODD"}; }
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -63,6 +71,61 @@ run () { "$STIVA" "$@" 2>&1 | grep -vE '^\[[0-9]+\] \[(INFO|DEBUG|WARN)\]'; }
 
 group () { printf '\n=== %s ===\n' "$1"; }
 
+# File $2 of container $1's rootfs: flattened for a user, an overlay for root.
+in_rootfs () {
+    local r="$ROOT/containers/$1/rootfs"
+    [ -d "$r" ] || r="$ROOT/containers/$1/merged"
+    cat "$r/$2" 2>/dev/null
+}
+
+# The host's pid of `/bin/stay <tag>`, whoever its parent is, or nothing and 1. Asked
+# of /proc and not of stiva: an OCI runtime that was killed leaves its container
+# running, and stiva's record names only one of the two.
+stay_pid () {
+    local p a b
+    for p in /proc/[0-9]*/cmdline; do
+        { IFS= read -r -d '' a && IFS= read -r -d '' b; } 2>/dev/null <"$p" || continue
+        if [ "$a" = /bin/stay ] && [ "$b" = "$1" ]; then
+            p="${p%/cmdline}"
+            printf '%s\n' "${p#/proc/}"
+            return 0
+        fi
+    done
+    return 1
+}
+# Up to five seconds for that process to appear, or to go.
+stay_runs () { for _ in $(seq 50); do stay_pid "$1" >/dev/null && return 0; sleep 0.1; done; return 1; }
+stay_gone () { for _ in $(seq 50); do stay_pid "$1" >/dev/null || return 0; sleep 0.1; done; return 1; }
+# The namespaces a process is in, as the host sees them. The process backend's
+# rootfs has no /proc, so the payload could not say.
+namespaces () { for n in user mnt pid net uts ipc; do readlink "/proc/$1/ns/$n"; done; }
+
+# pause_check <label> <container> <its payload's pid>
+#
+# What is written to a cgroup applies to everything in it, so `pause` refuses one that holds anything
+# but the container. Which of the two this container has is the kernel's to say. stiva makes none, and
+# runc does where the user's own is delegated. Answers 1 where it had to refuse.
+pause_check () {
+    local cg
+    cg="/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$3/cgroup")"
+    if [ "$(cat "$cg/cgroup.procs" 2>/dev/null)" != "$3" ]; then
+        assert_contains "$1: pause refuses a cgroup it shares" "shares its cgroup" "$(run pause "$2")"
+        return 1
+    fi
+    assert_contains "$1: stats counts the container alone" "PIDs:         1 " "$(run stats "$2")"
+    "$STIVA" pause "$2" >/dev/null 2>&1
+    assert_exit "$1: pause works on a cgroup of its own" 0 "$?"
+    if frozen_is 1 "$cg"; then ok "$1: and the kernel has frozen it"
+    else bad "$1: and the kernel has frozen it" "$(tr '\n' ' ' < "$cg/cgroup.events")"; fi
+    "$STIVA" unpause "$2" >/dev/null 2>&1
+    assert_exit "$1: unpause works" 0 "$?"
+    if frozen_is 0 "$cg"; then ok "$1: and it runs again"
+    else bad "$1: and it runs again" "$(tr '\n' ' ' < "$cg/cgroup.events")"; fi
+    return 0
+}
+# Up to five seconds for cgroup $2 to be frozen (1) or not (0).
+frozen_is () { for _ in $(seq 50); do grep -q "^frozen $1$" "$2/cgroup.events" && return 0; sleep 0.1; done; return 1; }
+
 # ── fixture: a tiny image ────────────────────────────────
 # Since v3.0.14 containers run INSIDE their rootfs, so a payload must exist in
 # the IMAGE — a host path like /bin/sleep is no longer reachable. Build static
@@ -92,10 +155,13 @@ if command -v cc >/dev/null 2>&1; then
     # `report` prints what a payload was handed: its working directory, two
     # variables and its arguments, so a test reads what reached it, not a spec.
     printf '#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\nstatic const char*g(const char*k){const char*v=getenv(k);return v?v:"-";}\nint main(int c,char**v){char d[256];if(!getcwd(d,256))d[0]=0;printf("cwd=%%s FOO=%%s BAR=%%s",d,g("FOO"),g("BAR"));for(int i=1;i<c;i++)printf(" [%%s]",v[i]);puts("");return 0;}\n' > "$WORK/r.c"
+    # `stay` stays. It is given a tag, so a test can find that very process.
+    printf '#include <unistd.h>\nint main(void){sleep(60);return 0;}\n' > "$WORK/n.c"
     if cc -static -o "$WORK/rootfs/bin/sleeper" "$WORK/s.c" 2>/dev/null \
        && cc -static -o "$WORK/rootfs/bin/errw" "$WORK/e.c" 2>/dev/null \
        && cc -static -o "$WORK/rootfs/bin/argvp" "$WORK/a.c" 2>/dev/null \
        && cc -static -o "$WORK/rootfs/bin/secprobe" "$WORK/p.c" 2>/dev/null \
+       && cc -static -o "$WORK/rootfs/bin/stay" "$WORK/n.c" 2>/dev/null \
        && cc -static -o "$WORK/rootfs/bin/report" "$WORK/r.c" 2>/dev/null; then
         HAVE_PAYLOAD=1
     fi
@@ -220,6 +286,8 @@ echo 'from-the-host' > "$WORK/in.txt"
 echo x > "$WORK/in0.txt"
 out="$(run cp "$WORK/in.txt" c2:/incoming.txt)"
 assert_contains "cp host->container echoes the destination" "incoming.txt" "$out"
+C2ID="$(run ps -a | awk -F'\t' '$4=="c2" {print $1}')"
+assert_contains "and the file is in the container's rootfs" "from-the-host" "$(in_rootfs "$C2ID" incoming.txt)"
 out="$(run cp c2:/incoming.txt "$WORK/back.txt")"
 assert_contains "cp container->host echoes the destination" "back.txt" "$out"
 if [ -f "$WORK/back.txt" ] && [ "$(cat "$WORK/back.txt")" = "from-the-host" ]; then
@@ -231,6 +299,157 @@ out="$(run cp c2:/a c2:/b)"
 assert_contains "cp refuses two container sides" "only one side" "$out"
 out="$(run cp /tmp/a /tmp/b)"
 assert_contains "cp refuses zero container sides" "must be" "$out"
+
+group "an overlay rootfs"
+# Where stiva may mount, which a user namespace of its own may, a container's rootfs is an overlay. The
+# process that mounted it has ended by the time another verb wants it.
+cat > "$WORK/overlay.sh" <<'OVERLAY'
+q () { "$STIVA" "$@" 2>/dev/null; }
+mounts () { grep -c " $STIVA_ROOT/" /proc/self/mounts; }
+export STIVA_ROOT="$1/ovl"
+mkdir "$STIVA_ROOT"
+q import "$1/rf.tar" demo v1 >/dev/null
+q run --name ov1 local/demo:v1 /bin/sleeper now >/dev/null
+q run --name ov2 local/demo:v1 /bin/sleeper now >/dev/null
+echo "mounted $(mounts)"
+q cp ov1:/greeting.txt "$1/ov-out.txt" >/dev/null; echo "out $(cat "$1/ov-out.txt")"
+echo into-the-overlay > "$1/ov-in.txt"
+q cp "$1/ov-in.txt" ov1:/ov-in.txt >/dev/null; echo "diff $(q diff ov1 | grep ov-in)"
+q export ov1 "$1/ov.tar" >/dev/null; echo "tar $(tar -xOf "$1/ov.tar" ./ov-in.txt ov-in.txt 2>/dev/null)"
+q rm ov1 >/dev/null; echo "rm $(mounts) $(ls "$STIVA_ROOT/containers" | wc -l)"
+# What a reboot leaves: the directory, and no mount on it.
+umount "$STIVA_ROOT"/containers/*/merged
+q export ov2 "$1/gone.tar" >/dev/null; echo "gone $? $(mounts) $(ls "$1" | grep -c gone)"
+q run --name ov3 local/demo:v1 /bin/sleeper now >/dev/null; echo "again $(mounts)"
+q prune >/dev/null; echo "prune $(mounts) $(ls "$STIVA_ROOT/containers" | wc -l)"
+# Here stiva is uid 0, and owns no namespace but its own. The process backend leaves a container three of
+# those stiva is in, and joining one of them again is refused.
+q import "$1/rf.tar" demo v1 >/dev/null
+q run -d --backend process --name ov4 local/demo:v1 /bin/sleeper >/dev/null
+echo "exec $(q exec ov4 /bin/errw)"
+q kill ov4 -s 9 >/dev/null; q prune >/dev/null
+OVERLAY
+OWN_NS="--user --map-root-user --mount"
+if [ "$(id -u)" -eq 0 ]; then OWN_NS="--mount"; fi
+# shellcheck disable=SC2086
+out="$(STIVA="$(realpath "$STIVA")" unshare $OWN_NS bash "$WORK/overlay.sh" "$WORK" 2>&1)"
+case "$out" in
+*"mounted 2"*)
+    assert_contains "cp reads from it" "out hello-from-the-image" "$out"
+    assert_contains "cp writes to it, and diff shows that" "diff A /ov-in.txt" "$out"
+    assert_contains "export archives it" "tar into-the-overlay" "$out"
+    assert_contains "rm unmounts it and removes the directory" "rm 1 1" "$out"
+    assert_contains "without its mount there is no empty archive" "gone 1 0 0" "$out"
+    assert_contains "prune unmounts and removes too" "again 1|prune 0 0" "$(printf '%s' "$out" | tr '\n' '|')"
+    if ! command -v nsenter >/dev/null 2>&1; then
+        skip "exec as uid 0 of a user namespace (no nsenter here)"
+    else
+        assert_contains "exec works for uid 0 of a user namespace" "exec to-stdout" "$out"
+    fi ;;
+*)  skip "an overlay rootfs (no overlay mount here: $(printf '%s' "$out" | head -1))" ;;
+esac
+
+group "several at once"
+# Every command is a process of its own, and they share one store. The first runs of an image unpack
+# its layers, and each used to clear away what another had half written.
+MANY="$WORK/many"
+mkdir "$MANY"
+if [ "$CAN_RUN" -eq 1 ]; then
+    STIVA_ROOT="$MANY" "$STIVA" import "$WORK/rf.tar" demo v1 >/dev/null 2>&1
+    for i in 1 2 3 4 5 6 7 8; do
+        STIVA_ROOT="$MANY" "$STIVA" run local/demo:v1 -- /bin/argvp "whole" >"$WORK/many.$i" 2>/dev/null &
+    done
+    wait
+    assert_exit "eight first runs of an image all run it" 8 "$(cat "$WORK"/many.[1-8] | grep -cF '[whole]')"
+else
+    skip "first runs at once ($WHY_NOT)"
+fi
+# Each read the index and wrote it back with its own image in it, and exited 0.
+for i in 1 2 3 4 5 6 7 8; do
+    mkdir "$WORK/many-rf$i"
+    echo "$i" > "$WORK/many-rf$i/f"
+    tar -cf "$WORK/many$i.tar" -C "$WORK/many-rf$i" .
+done
+for i in 1 2 3 4 5 6 7 8; do
+    STIVA_ROOT="$MANY" "$STIVA" import "$WORK/many$i.tar" "many$i" v1 >/dev/null 2>&1 &
+done
+wait
+assert_exit "eight imports at once are eight images" 8 "$(STIVA_ROOT="$MANY" run images | grep -c 'local/many')"
+# What another process has stored for an image that the index does not name yet is not garbage. Holding
+# the lock that such a process holds stands in for one that takes its time.
+if command -v flock >/dev/null 2>&1; then
+    echo junk > "$MANY/blobs/sha256/$(printf junk | sha256sum | cut -d' ' -f1)"
+    out="$(STIVA_ROOT="$MANY" flock -s "$MANY/.store.lock" "$STIVA" gc 2>&1)"
+    assert_exit "gc beside a pull fails" 1 "$?"
+    assert_contains "and says why" "another stiva is adding an image" "$out"
+    assert_contains "and by itself it collects" "Removed 1 unreferenced" "$(STIVA_ROOT="$MANY" run gc)"
+else
+    skip "gc beside a pull (no flock here)"
+fi
+drop_root "$MANY"
+
+group "a data root however it is spelled"
+# A runtime runs in its bundle and compares paths as text, so one of these reached it as another place or
+# as a rootfs that its own mounts are outside of. `run -d` then printed an id for a payload that never
+# ran, which is why its log is read. All of them name one root, and so find each other's containers.
+#
+# spelled <label> <backend> <STIVA_ROOT> [--root <root>]
+spelled () {
+    local label="$1: $2" how="$2" env="$3" id="" got=""
+    shift 3
+    n=$((n + 1))
+    out="$(cd "$WORK" && STIVA_ROOT="$env" "$STIVA" "$@" run --backend "$how" local/demo:v1 -- /bin/argvp "front $n" 2>&1)"
+    assert_contains "$label: run" "[front $n]" "$out"
+    id="$(cd "$WORK" && STIVA_ROOT="$env" "$STIVA" "$@" run -d --backend "$how" local/demo:v1 -- /bin/argvp "back $n" 2>/dev/null)"
+    # The id was printed when the payload had started, and it writes a moment later.
+    for _ in $(seq 50); do
+        got="$(cat "$WORK/rel/containers/${id:-none}/container.log" 2>/dev/null)"
+        case "$got" in *"[back $n]"*) break ;; esac
+        sleep 0.1
+    done
+    assert_contains "$label: run -d" "[back $n]" "$got"
+}
+if [ "$CAN_RUN" -eq 1 ]; then
+    n=0
+    ln -s rel "$WORK/rel-link"
+    ln -s "$WORK" "$WORK/here"
+    (cd "$WORK" && "$STIVA" --root ./rel/ import rf.tar demo v1) >/dev/null 2>&1
+    for how in oci process; do
+        if [ "$how" = oci ] && [ "$HAVE_OCI" -eq 0 ]; then
+            skip "data roots on the OCI backend (no runc or crun here)"
+            continue
+        fi
+        spelled "rel" "$how" /nonexistent --root rel
+        spelled "./rel" "$how" /nonexistent --root ./rel
+        spelled "rel/" "$how" /nonexistent --root rel/
+        spelled "an absolute path" "$how" /nonexistent --root "$WORK/rel"
+        spelled "an absolute path and a slash" "$how" /nonexistent --root "$WORK/rel/"
+        spelled "a symlink" "$how" /nonexistent --root rel-link
+        spelled "below a symlink" "$how" /nonexistent --root "$WORK/here/rel"
+        spelled "STIVA_ROOT=./rel" "$how" ./rel
+        spelled "STIVA_ROOT is a symlink and a slash" "$how" "$WORK/rel-link/"
+        if command -v nsenter >/dev/null 2>&1; then
+            (cd "$WORK" && "$STIVA" --root ./rel run -d --backend "$how" --name "s-$how" local/demo:v1 -- /bin/stay "s$$-$how") >/dev/null 2>&1
+            assert_contains "$how: exec by another spelling of the root" "to-stdout" "$("$STIVA" --root "$WORK/rel-link/" exec "s-$how" /bin/errw 2>/dev/null)"
+            "$STIVA" --root "$WORK/rel" kill "s-$how" -s 9 >/dev/null 2>&1
+        else
+            skip "$how: exec by another spelling of the root (no nsenter here)"
+        fi
+    done
+    # A name that config.json cannot hold. There is no id for what cannot start.
+    if [ "$HAVE_OCI" -eq 1 ]; then
+        BAD="$WORK/$(printf 'not-utf8-\377')"
+        "$STIVA" --root "$BAD" import "$WORK/rf.tar" demo v1 >/dev/null 2>&1
+        out="$("$STIVA" --root "$BAD" run -d --backend oci local/demo:v1 -- /bin/argvp x 2>"$WORK/bad.err")"; rc=$?
+        assert_exit "a root that an OCI runtime cannot take fails" 1 "$rc"
+        assert_exit "and prints no id" 0 "${#out}"
+        assert_contains "and says why" "no absolute path to give an OCI runtime" "$(cat "$WORK/bad.err")"
+        drop_root "$BAD"
+    fi
+    drop_root "$WORK/rel"
+else
+    skip "data roots ($WHY_NOT)"
+fi
 
 group "logs --follow"
 # -f must TERMINATE once the container is no longer running, the way
@@ -292,7 +511,7 @@ STIVA_ROOT="$FOLLOW_ROOT" "$STIVA" run local/followed:v1 /bin/true >/dev/null 2>
 wait "$follow_pid"; rc=$?
 assert_exit "a cross-process follow terminates on its count" 0 "$rc"
 assert_contains "and saw the other process's events" '"event":"created"' "$(cat "$WORK/follow.out")"
-rm -rf "$FOLLOW_ROOT"
+drop_root "$FOLLOW_ROOT"
 
 # An empty root reports itself on stderr and leaves stdout clean, so a
 # `stiva events > file` on a fresh host produces an empty file, not a message.
@@ -313,7 +532,7 @@ if [ -f "$OFF_ROOT/events.jsonl" ]; then
 else
     ok "STIVA_EVENTS=off writes no event log"
 fi
-rm -rf "$OFF_ROOT"
+drop_root "$OFF_ROOT"
 
 group "run -d (detached)"
 if [ "$CAN_RUN" -eq 0 ]; then
@@ -393,7 +612,7 @@ assert_contains "and the image is listed" "local/smokebuilt:v1" "$out"
 run run --name builtc local/smokebuilt:v1 /bin/true >/dev/null 2>&1
 BCID="$(run ps -a | awk -F'\t' '$4=="builtc" || $2=="builtc" {print $1}' | head -1)"
 if [ -z "$BCID" ]; then BCID="$(run ps -a | tail -1 | awk '{print $1}')"; fi
-if [ -f "$ROOT/containers/$BCID/rootfs/payload/marker.txt" ]; then
+if in_rootfs "$BCID" payload/marker.txt >/dev/null; then
     ok "the built layer's file is present in the container rootfs"
 else
     bad "the built layer's file is present in the container rootfs" "no marker.txt under $BCID"
@@ -420,7 +639,7 @@ else
 fi
 run run --name builtc2 local/smokebuilt:v1 /bin/true >/dev/null 2>&1
 BCID2="$(run ps -a | tail -1 | awk '{print $1}')"
-if grep -q 'edited-in-place' "$ROOT/containers/$BCID2/rootfs/payload/marker.txt" 2>/dev/null; then
+if in_rootfs "$BCID2" payload/marker.txt | grep -q 'edited-in-place'; then
     ok "and a container from the rebuilt tag sees the EDITED file"
 else
     bad "and a container from the rebuilt tag sees the EDITED file" "stale or missing marker.txt"
@@ -511,7 +730,7 @@ group "confinement"
 # What a payload reads from the kernel, on each path `run` can take. Through kavach
 # 3.14.3 the OCI backend, the default where runc is installed, read seccomp=0 nnp=0
 # and its mount succeeded, under every test here: they asserted the policy, and the
-# spec dropped it. `exec` is left out: it has no filter yet (roadmap v3.2.2).
+# spec dropped it. `exec` is left out: it has no filter yet (roadmap v3.2.3).
 if [ "$CAN_RUN" -eq 1 ]; then
     out="$(run run local/demo:v1 /bin/secprobe)"
     assert_contains "the default path has both" "seccomp=2 nnp=1" "$out"
@@ -770,9 +989,6 @@ else
     # The container's exit code becomes stiva's, the way docker exec behaves.
     "$STIVA" exec execsmoke /bin/errw >/dev/null 2>&1
     assert_exit "the command's exit code is stiva's exit code" 3 "$?"
-    # What a write to a cgroup does, it does to everything in it, and this one holds this script.
-    out="$(run pause execsmoke 2>&1)"
-    assert_contains "pause refuses a cgroup it shares" "shares its cgroup" "$out"
     run stop execsmoke >/dev/null 2>&1
     # A stopped container must refuse, not hang or exec on the host.
     out="$(run exec execsmoke /bin/true 2>&1)"
@@ -788,9 +1004,106 @@ else
     wait
 fi
 
+group "pause"
+if [ "$CAN_RUN" -eq 0 ]; then
+    skip "pause ($WHY_NOT)"
+else
+    run run -d --name pausehere local/demo:v1 -- /bin/stay "here-$$" >/dev/null 2>&1
+    pause_check "from this shell" pausehere "$(stay_pid "here-$$")"
+    run kill pausehere -s 9 >/dev/null 2>&1
+    # The same in a scope of the user's own manager, whose cgroup is theirs.
+    if [ "$HAVE_OCI" -eq 0 ]; then
+        skip "pause in a delegated cgroup (no runc or crun here)"
+    elif ! systemd-run --user --scope --quiet true >/dev/null 2>&1; then
+        skip "pause in a delegated cgroup (no user manager here)"
+    else
+        systemd-run --user --scope --quiet "$STIVA" run -d --backend oci --name pauseown \
+            local/demo:v1 -- /bin/stay "own-$$" >/dev/null 2>&1
+        # Beside it in that scope is the runtime, so alone is not a given.
+        pause_check "delegated" pauseown "$(stay_pid "own-$$")" \
+            || skip "pause in a cgroup of its own (the runtime made none)"
+        run kill pauseown -s 9 >/dev/null 2>&1
+    fi
+fi
+
+group "a detached container from another process"
+# On the OCI backend the process stiva starts is the runtime, and the container is a
+# child of it in namespaces of its own. Every command here has to reach the payload.
+if [ "$CAN_RUN" -eq 0 ]; then
+    skip "a detached container from another process ($WHY_NOT)"
+else
+    for how in oci process; do
+        if [ "$how" = oci ] && [ "$HAVE_OCI" -eq 0 ]; then
+            skip "a detached container on the OCI backend (no runc or crun here)"
+            continue
+        fi
+        run run -d --backend "$how" --name "ns-$how" local/demo:v1 -- /bin/stay "tag-$how-$$" >/dev/null 2>&1
+        PAYLOAD="$(stay_pid "tag-$how-$$")"
+        assert_exit "$how: run -d returns with the payload running" 0 "$?"
+        # Its config holds the container's environment, and nothing removed it once
+        # the stiva that wrote it had exited.
+        left="$(grep -ls -- "$ROOT" /tmp/kavach-oci-*/config.json)"
+        assert_exit "$how: and with no bundle left in /tmp" "" "$left"
+        out="$(run top "ns-$how")"
+        assert_contains "$how: top lists the payload" "/bin/stay tag-$how-$$" "$out"
+        assert_exit "$how: and nothing around it" 2 "$(printf '%s\n' "$out" | wc -l)"
+        mine="$(namespaces self)"
+        theirs="$(namespaces "$PAYLOAD")"
+        assert_exit "$how: the payload's namespaces can be read" 6 "$(printf '%s\n' "$theirs" | wc -l)"
+        # Which of them are the container's own is the backend's to say. The mount and
+        # network ones are on both.
+        for n in mnt net; do
+            assert_absent "$how: its $n namespace is not the host's" "$(printf '%s\n' "$mine" | grep "^$n:")" "$theirs"
+        done
+        if command -v nsenter >/dev/null 2>&1; then
+            run exec "ns-$how" /bin/stay "exec-$how-$$" >/dev/null 2>&1 &
+            if stay_runs "exec-$how-$$"; then ok "$how: exec runs beside it"
+            else bad "$how: exec runs beside it" "no such process"; fi
+            EXECED="$(stay_pid "exec-$how-$$")"
+            assert_exit "$how: and in the same namespaces" "$theirs" "$(namespaces "$EXECED")"
+            if [ -n "$EXECED" ]; then kill -9 "$EXECED"; fi
+            wait
+        else
+            skip "$how: exec in the container's namespaces (no nsenter here)"
+        fi
+        run kill "ns-$how" -s 9 >/dev/null 2>&1
+        if stay_gone "tag-$how-$$"; then ok "$how: kill -s 9 ends the payload"
+        else bad "$how: kill -s 9 ends the payload" "it still runs"; fi
+    done
+    # A payload that does not handle SIGTERM: as pid 1 of a namespace it never sees
+    # one, so this is the SIGKILL after the grace.
+    run run -d --name nsstop local/demo:v1 -- /bin/stay tag-stop-$$ >/dev/null 2>&1
+    run stop nsstop >/dev/null 2>&1
+    if stay_gone tag-stop-$$; then ok "stop ends the payload too"
+    else bad "stop ends the payload too" "it still runs"; fi
+fi
+if [ "$CAN_RUN" -eq 1 ]; then
+    # `run -d` waits for the payload to start, so it sees that this one did not. The code
+    # is runc's own on the OCI backend, and the shell's "not found" on the other.
+    for how in oci process; do
+        want=127
+        if [ "$how" = oci ]; then
+            if [ "$HAVE_OCI" -eq 0 ]; then continue; fi
+            want=1
+        fi
+        id="$("$STIVA" run -d --backend "$how" --name "absent-$how" local/demo:v1 /bin/no-such-program 2>/dev/null)"
+        assert_exit "$how: run -d of a program the image does not have exits 0" 0 "$?"
+        assert_exit "$how: and prints an id" 32 "$(printf '%s' "$id" | tr -d '\n' | tr -cd '0-9a-f' | wc -c)"
+        out="$("$STIVA" wait "absent-$how" 2>/dev/null)"
+        assert_exit "$how: and wait has the failure" "$want" "$out"
+        assert_contains "$how: with an event" died "$(run events | grep -- "${id:-no id}")"
+        if [ "$how" = oci ]; then
+            assert_contains "$how: and the log says why" "/bin/no-such-program" "$(run logs "absent-$how")"
+        fi
+    done
+fi
+
+# This script names every container, and a verb given a name once wrote it into the event.
+out="$("$STIVA" events 2>/dev/null | grep -vE '"container_id":"[0-9a-f]{32}"')"
+assert_exit "every event has its container's id" "" "$out"
+
 # A second root, for records a command should never have written itself.
 ODD="$(mktemp -d)"
-trap 'rm -rf "$ROOT" "$WORK" "$ODD"' EXIT
 printf '[{"id":"odd1","name":"na\\u001b[2Jme","image_id":"","image_ref":"im\\u001b]0;x","state":"Stopped"}]' \
     > "$ODD/state.json"
 out="$(STIVA_ROOT="$ODD" "$STIVA" ps -a 2>/dev/null)"
@@ -811,6 +1124,16 @@ assert_contains "and the file is as it was" '"name":5' "$(cat "$ODD/cron.json")"
 # A failure used to exit 1 and say nothing.
 out="$(STIVA_ROOT="$ODD" "$STIVA" export odd1 "$WORK/odd.tar" 2>&1 | grep -v '^\[[0-9]*\] \[')"
 assert_contains "export says why it failed" "cannot read" "$out"
+
+# A container that ended by itself still has its network helper, and its directory the only record of it.
+mkdir -p "$ODD/containers/odd1"
+sleep 20 &
+helper=$!
+printf '%s %s' "$helper" "$(awk '{print $22}' "/proc/$helper/stat")" > "$ODD/containers/odd1/rootless-net.pid"
+STIVA_ROOT="$ODD" "$STIVA" prune >/dev/null 2>&1
+wait "$helper" 2>/dev/null
+assert_exit "prune ends a container's network helper" 143 "$?"
+assert_exit "and removes its directory" "" "$(ls "$ODD/containers")"
 
 printf '\n────────────────────────────\n'
 printf '  %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"

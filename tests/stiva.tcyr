@@ -28,6 +28,9 @@ include "src/agent.cyr"
 include "src/fleet.cyr"
 include "src/mcp.cyr"
 include "src/stiva_core.cyr"
+include "tests/scratch.cyr"
+include "tests/field_layout.cyr"
+include "tests/field_layout_run.cyr"
 
 # ── error.cyr (rust-old/src/error.rs) ────────────────────────────
 fn _test_error_names() {
@@ -137,10 +140,10 @@ fn _test_build_state_json() {
 
 fn _test_parse_bundle_minimal() {
     test_group("parse_bundle_minimal");
-    var dir = "/tmp/stiva_oci_min";
+    var dir = _tp("stiva_oci_min");
     sys_mkdir(dir, 0x1ED);
     var cfg = "{\"ociVersion\":\"1.2.0\",\"process\":{\"args\":[\"/bin/sh\",\"-c\",\"echo hello\"],\"env\":[\"PATH=/usr/bin\",\"HOME=/root\"]},\"root\":{\"path\":\"rootfs\"}}";   #skip-lint
-    file_write_all("/tmp/stiva_oci_min/config.json", cfg, strlen(cfg));
+    file_write_all(_tp("stiva_oci_min/config.json"), cfg, strlen(cfg));
     var config = parse_bundle(dir);
     assert_eq(config != 0, 1, "parsed non-null");
     var c: ContainerConfig = config;
@@ -156,10 +159,10 @@ fn _test_parse_bundle_minimal() {
 
 fn _test_parse_bundle_with_resources() {
     test_group("parse_bundle_with_resources");
-    var dir = "/tmp/stiva_oci_res";
+    var dir = _tp("stiva_oci_res");
     sys_mkdir(dir, 0x1ED);
     var cfg = "{\"ociVersion\":\"1.2.0\",\"process\":{\"args\":[\"/bin/true\"]},\"root\":{\"path\":\"rootfs\"},\"hostname\":\"test-host\",\"linux\":{\"resources\":{\"memory\":{\"limit\":268435456},\"pids\":{\"limit\":100}}}}";   #skip-lint
-    file_write_all("/tmp/stiva_oci_res/config.json", cfg, strlen(cfg));
+    file_write_all(_tp("stiva_oci_res/config.json"), cfg, strlen(cfg));
     var c: ContainerConfig = parse_bundle(dir);
     assert_eq(c.memory_limit, 268435456, "memory_limit");
     assert_eq(c.max_pids, 100, "max_pids");
@@ -169,7 +172,7 @@ fn _test_parse_bundle_with_resources() {
 
 fn _test_parse_bundle_missing_config() {
     test_group("parse_bundle_missing_config");
-    var dir = "/tmp/stiva_oci_missing";
+    var dir = _tp("stiva_oci_missing");
     sys_mkdir(dir, 0x1ED);
     assert_eq(parse_bundle(dir), 0, "missing config.json -> 0");
     return 0;
@@ -334,7 +337,7 @@ fn _test_audit_result_serde() {
 
 fn _test_audit_log_write_and_read() {
     test_group("audit_log_write_and_read");
-    var path = "/tmp/stiva_audit_test_wr.log";
+    var path = _tp("stiva_audit_test_wr.log");
     xunlink(path);
     var log = stiva_audit_log_new(path);
     audit_log_log(log, audit_entry_container(AUDIT_OP_CREATE, "c1", AUDIT_RESULT_SUCCESS, 0));
@@ -350,7 +353,7 @@ fn _test_audit_log_write_and_read() {
 
 fn _test_audit_log_read_limit() {
     test_group("audit_log_read_limit");
-    var path = "/tmp/stiva_audit_test_lim.log";
+    var path = _tp("stiva_audit_test_lim.log");
     xunlink(path);
     var log = stiva_audit_log_new(path);
     var i = 0;
@@ -366,7 +369,7 @@ fn _test_audit_log_read_limit() {
 
 fn _test_audit_log_empty() {
     test_group("audit_log_empty");
-    var path = "/tmp/stiva_audit_test_empty.log";
+    var path = _tp("stiva_audit_test_empty.log");
     xunlink(path);
     var log = stiva_audit_log_new(path);
     var entries = audit_log_read_entries(log, 10);
@@ -489,11 +492,11 @@ fn _test_dns_registry_inject() {
     test_group("dns_registry_inject");
     var reg: DnsRegistry = dns_registry_new();
     dns_registry_register(reg, "db", "172.17.0.3");
-    sys_mkdir("/tmp/nm_inject_test", 448);
-    var rc = dns_registry_inject_into(reg, "/tmp/nm_inject_test", "172.17.0.2", "web");
+    sys_mkdir(_tp("nm_inject_test"), 448);
+    var rc = dns_registry_inject_into(reg, _tp("nm_inject_test"), "172.17.0.2", "web");
     assert_eq(rc, STIVA_ERR_OK, "inject ok");
     var buf = alloc(4096);
-    var n = file_read_all("/tmp/nm_inject_test/etc/hosts", buf, 4095);
+    var n = file_read_all(_tp("nm_inject_test/etc/hosts"), buf, 4095);
     store8(buf + n, 0);
     assert_eq(strstr(buf, "172.17.0.2\tweb") >= 0, 1, "self entry");
     assert_eq(strstr(buf, "172.17.0.3\tdb") >= 0, 1, "db entry");
@@ -593,13 +596,13 @@ fn _test_dns_parse_ipv4_reject() {
 
 fn _test_dns_inject_resolv_conf_to_rootfs() {
     test_group("network_dns::inject_resolv_conf_to_rootfs");
-    var dir = "/tmp/stiva_nd_rc";
+    var dir = _tp("stiva_nd_rc");
     sys_mkdir(dir, 0x1ED);
     var servers = vec_new();
     vec_push(servers, network_dns_parse_ipv4("1.1.1.1"));
     vec_push(servers, network_dns_parse_ipv4("1.0.0.1"));
     assert_eq(network_dns_inject_resolv_conf(dir, servers), 0, "inject ok");
-    var content = read_file_cstr("/tmp/stiva_nd_rc/etc/resolv.conf");
+    var content = read_file_cstr(_tp("stiva_nd_rc/etc/resolv.conf"));
     assert_eq(strstr(content, "nameserver 1.1.1.1") >= 0, 1, "has 1.1.1.1");
     assert_eq(strstr(content, "nameserver 1.0.0.1") >= 0, 1, "has 1.0.0.1");
     return 0;
@@ -607,21 +610,21 @@ fn _test_dns_inject_resolv_conf_to_rootfs() {
 
 fn _test_dns_inject_resolv_conf_defaults_when_empty() {
     test_group("network_dns::inject_resolv_conf_defaults_when_empty");
-    var dir = "/tmp/stiva_nd_def";
+    var dir = _tp("stiva_nd_def");
     sys_mkdir(dir, 0x1ED);
     var empty = vec_new();
     assert_eq(network_dns_inject_resolv_conf(dir, empty), 0, "inject ok");
-    var content = read_file_cstr("/tmp/stiva_nd_def/etc/resolv.conf");
+    var content = read_file_cstr(_tp("stiva_nd_def/etc/resolv.conf"));
     assert_eq(strstr(content, "nameserver 8.8.8.8") >= 0, 1, "default 8.8.8.8");
     return 0;
 }
 
 fn _test_dns_inject_hosts_to_rootfs() {
     test_group("network_dns::inject_hosts_to_rootfs");
-    var dir = "/tmp/stiva_nd_hosts";
+    var dir = _tp("stiva_nd_hosts");
     sys_mkdir(dir, 0x1ED);
     assert_eq(network_dns_inject_hosts(dir, network_dns_parse_ipv4("172.17.0.2"), "mycontainer"), 0, "inject ok");
-    var content = read_file_cstr("/tmp/stiva_nd_hosts/etc/hosts");
+    var content = read_file_cstr(_tp("stiva_nd_hosts/etc/hosts"));
     assert_eq(strstr(content, "127.0.0.1\tlocalhost") >= 0, 1, "localhost line");
     assert_eq(strstr(content, "172.17.0.2\tmycontainer") >= 0, 1, "container line");
     return 0;
@@ -629,10 +632,10 @@ fn _test_dns_inject_hosts_to_rootfs() {
 
 fn _test_dns_inject_hostname_to_rootfs() {
     test_group("network_dns::inject_hostname_to_rootfs");
-    var dir = "/tmp/stiva_nd_hn";
+    var dir = _tp("stiva_nd_hn");
     sys_mkdir(dir, 0x1ED);
     assert_eq(network_dns_inject_hostname(dir, "web-server"), 0, "inject ok");
-    var content = read_file_cstr("/tmp/stiva_nd_hn/etc/hostname");
+    var content = read_file_cstr(_tp("stiva_nd_hn/etc/hostname"));
     assert_eq(streq(content, "web-server\n"), 1, "hostname content");
     return 0;
 }
@@ -668,12 +671,12 @@ fn _test_dns_inject_defaults_when_empty() {
     test_group("network_dns::inject_defaults_when_empty");
     # The downstream guard: an empty server list must still produce a usable
     # resolv.conf inside the container rather than an empty file.
-    var rootfs = "/tmp/stiva-t-dns-empty";
+    var rootfs = _tp("stiva-t-dns-empty");
     _stor_remove_dir_all(rootfs);
     _stor_mkdir_p(rootfs);
     assert_eq(network_dns_inject_resolv_conf(rootfs, vec_new()), 0, "inject with an empty list");
     var buf = alloc(4096);
-    var n = file_read_all("/tmp/stiva-t-dns-empty/etc/resolv.conf", buf, 4095);
+    var n = file_read_all(_tp("stiva-t-dns-empty/etc/resolv.conf"), buf, 4095);
     assert(n > 0, "resolv.conf written");
     if (n > 0) {
         store8(buf + n, 0);
@@ -928,6 +931,54 @@ fn _test_parse_port_mappings_multiple() {
     vec_push(specs, "443");
     var mappings = parse_port_mappings(specs);
     assert_eq(vec_len(mappings), 3, "len 3");
+    return 0;
+}
+
+# A field of /proc/<pid>/status, wherever it lies. The file is read in pieces of 4096 bytes, so each
+# line below also has its key and its value cut in two at every place by the length of what is before.
+fn _test_proc_status_field() {
+    test_group("proc_status_field");
+    var path = _tp("status");
+    var out = alloc(32);
+    var bad = 0;
+    var before = 4070;
+    while (before < 4110) {
+        var sb = str_builder_new();
+        var i = 1;
+        while (i < before) {
+            str_builder_add_cstr(sb, "g");
+            i = i + 1;
+        }
+        str_builder_add_cstr(sb, "\nCapEff:\t0000000000001000\nCapBnd:\t2\n");
+        var text = str_cstr(str_builder_build(sb));
+        file_write_all(path, text, strlen(text));
+        if (_proc_status_field(path, "CapEff:\t", out, 32) != 16) { bad = bad + 1; }
+        elif (streq(out, "0000000000001000") == 0) { bad = bad + 1; }
+        if (_rl_status_is_unprivileged(path) != 0) { bad = bad + 1; }
+        before = before + 1;
+    }
+    assert_eq(bad, 0, "found and read whole at each of 40 places");
+
+    file_write_all(path, "A:\t1\nCapEff:\t0\nAB:\t2", 20);
+    assert_eq(_proc_status_field(path, "AB:\t", out, 32), 1, "the last line, with no newline");
+    assert_streq(out, "2", "and not that of a key it starts with");
+    assert_eq(_proc_status_field(path, "B:\t", out, 32), 0 - 1, "a key begins its line");
+    assert_eq(_proc_status_field(path, "CapEff:\t", out, 2), 1, "a value that just fits");
+    assert_eq(_proc_status_field(path, "CapEff:\t", out, 1), 0 - 1, "and one that does not");
+    assert_eq(_proc_status_field(_tp("no-such-status"), "A:\t", out, 32), 0 - 1, "no such file");
+    # "A" stands before this key in memory too. A line that has left the key does not look for it there.
+    file_write_all(path, "AAB:\t2\n", 7);
+    assert_eq(_proc_status_field(path, "AB:\t" + 1, out, 32), 0 - 1, "nor does what is before the key count");
+
+    assert_eq(_rl_status_is_unprivileged(path), 1, "no capability");
+    file_write_all(path, "CapEff:\t0000000000000fff\n", 25);
+    assert_eq(_rl_status_is_unprivileged(path), 1, "not CAP_NET_ADMIN");
+    file_write_all(path, "CapEff:\t000001ffffffffff\n", 25);
+    assert_eq(_rl_status_is_unprivileged(path), 0, "all of them");
+    file_write_all(path, "CapEff:\tno number\n", 18);
+    assert_eq(_rl_status_is_unprivileged(path), 1, "not a number");
+    file_write_all(path, "Name:\tx\n", 8);
+    assert_eq(_rl_status_is_unprivileged(path), 1, "no such line");
     return 0;
 }
 
@@ -1503,15 +1554,15 @@ fn _test_network_manager_connect_to_nonexistent_network_fails() {
 
 fn _test_network_manager_connect_with_dns_injection() {
     test_group("network_manager_connect_with_dns_injection");
-    var root = "/tmp/stiva-nm-dns-test";
+    var root = _tp("stiva-nm-dns-test");
     sys_mkdir(root, 0x1FF);
     var mgr = network_manager_new();
     var e1 = vec_new();
     var cn = network_manager_connect_container(mgr, "c1-abcdef123456", network_manager_default_bridge(), e1, root);
     assert(cn != 0, "connected with rootfs");
-    assert_eq(file_exists("/tmp/stiva-nm-dns-test/etc/resolv.conf"), 1, "resolv.conf injected");
-    assert_eq(file_exists("/tmp/stiva-nm-dns-test/etc/hosts"), 1, "hosts injected");
-    assert_eq(file_exists("/tmp/stiva-nm-dns-test/etc/hostname"), 1, "hostname injected");
+    assert_eq(file_exists(_tp("stiva-nm-dns-test/etc/resolv.conf")), 1, "resolv.conf injected");
+    assert_eq(file_exists(_tp("stiva-nm-dns-test/etc/hosts")), 1, "hosts injected");
+    assert_eq(file_exists(_tp("stiva-nm-dns-test/etc/hostname")), 1, "hostname injected");
     return 0;
 }
 
@@ -1595,7 +1646,7 @@ fn _test_strip_encrypted_suffix_works() {
 fn _test_load_key_from_file() {
     test_group("load_key_from_file");
     # Mirrors rust-old load_key_from_file: write 32 x 0x42 bytes, load, compare.
-    var path = "/tmp/stiva_enc_test.key";
+    var path = _tp("stiva_enc_test.key");
     var kd = alloc(32);
     memset(kd, 0x42, 32);
     file_write_all(path, kd, 32);
@@ -1798,13 +1849,13 @@ fn _test_runtime_process_info_serde() {
 # (rust-old runtime.rs: copy_into_container_creates_file).
 fn _test_runtime_copy_into_container() {
     test_group("runtime_copy_into_container");
-    sys_mkdir("/tmp/stiva_cp_in", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_in/rootfs", 0x1ED);
-    file_write_all("/tmp/stiva_cp_in/hello.txt", "hello", 5);
-    assert_eq(copy_into_container("/tmp/stiva_cp_in/rootfs",
-        "/tmp/stiva_cp_in/hello.txt", "/app/hello.txt"), 0, "copy ok");
+    sys_mkdir(_tp("stiva_cp_in"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_in/rootfs"), 0x1ED);
+    file_write_all(_tp("stiva_cp_in/hello.txt"), "hello", 5);
+    assert_eq(copy_into_container(_tp("stiva_cp_in/rootfs"),
+        _tp("stiva_cp_in/hello.txt"), "/app/hello.txt"), 0, "copy ok");
     var buf = alloc(64);
-    var n = file_read_all("/tmp/stiva_cp_in/rootfs/app/hello.txt", buf, 63);
+    var n = file_read_all(_tp("stiva_cp_in/rootfs/app/hello.txt"), buf, 63);
     store8(buf + n, 0);
     assert_eq(streq(buf, "hello"), 1, "content hello");
     return 0;
@@ -1814,14 +1865,14 @@ fn _test_runtime_copy_into_container() {
 # copy_from_container_reads_file).
 fn _test_runtime_copy_from_container() {
     test_group("runtime_copy_from_container");
-    sys_mkdir("/tmp/stiva_cp_out", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_out/rootfs", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_out/rootfs/data", 0x1ED);
-    file_write_all("/tmp/stiva_cp_out/rootfs/data/out.txt", "result", 6);
-    assert_eq(copy_from_container("/tmp/stiva_cp_out/rootfs", "/data/out.txt",
-        "/tmp/stiva_cp_out/output.txt"), 0, "copy ok");
+    sys_mkdir(_tp("stiva_cp_out"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_out/rootfs"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_out/rootfs/data"), 0x1ED);
+    file_write_all(_tp("stiva_cp_out/rootfs/data/out.txt"), "result", 6);
+    assert_eq(copy_from_container(_tp("stiva_cp_out/rootfs"), "/data/out.txt",
+        _tp("stiva_cp_out/output.txt")), 0, "copy ok");
     var buf = alloc(64);
-    var n = file_read_all("/tmp/stiva_cp_out/output.txt", buf, 63);
+    var n = file_read_all(_tp("stiva_cp_out/output.txt"), buf, 63);
     store8(buf + n, 0);
     assert_eq(streq(buf, "result"), 1, "content result");
     return 0;
@@ -1831,10 +1882,10 @@ fn _test_runtime_copy_from_container() {
 # copy_from_container_missing_source).
 fn _test_runtime_copy_from_missing() {
     test_group("runtime_copy_from_missing");
-    sys_mkdir("/tmp/stiva_cp_miss", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_miss/rootfs", 0x1ED);
-    assert_eq(copy_from_container("/tmp/stiva_cp_miss/rootfs", "/nope",
-        "/tmp/stiva_cp_miss/out"), 0 - 1, "missing source -> -1");
+    sys_mkdir(_tp("stiva_cp_miss"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_miss/rootfs"), 0x1ED);
+    assert_eq(copy_from_container(_tp("stiva_cp_miss/rootfs"), "/nope",
+        _tp("stiva_cp_miss/out")), 0 - 1, "missing source -> -1");
     return 0;
 }
 
@@ -1842,18 +1893,18 @@ fn _test_runtime_copy_from_missing() {
 # Exercises the is_dir() directory branch that a file-only copy test cannot reach.
 fn _test_runtime_copy_dir_recursive() {
     test_group("runtime_copy_dir_recursive");
-    sys_mkdir("/tmp/stiva_cp_dir", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_dir/src", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_dir/src/sub", 0x1ED);
-    file_write_all("/tmp/stiva_cp_dir/src/a.txt", "a", 1);
-    file_write_all("/tmp/stiva_cp_dir/src/sub/b.txt", "b", 1);
-    assert_eq(copy_into_container("/tmp/stiva_cp_dir", "/tmp/stiva_cp_dir/src", "/dst"), 0, "copy ok");
+    sys_mkdir(_tp("stiva_cp_dir"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_dir/src"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_dir/src/sub"), 0x1ED);
+    file_write_all(_tp("stiva_cp_dir/src/a.txt"), "a", 1);
+    file_write_all(_tp("stiva_cp_dir/src/sub/b.txt"), "b", 1);
+    assert_eq(copy_into_container(_tp("stiva_cp_dir"), _tp("stiva_cp_dir/src"), "/dst"), 0, "copy ok");
     var b1 = alloc(8);
-    var n1 = file_read_all("/tmp/stiva_cp_dir/dst/a.txt", b1, 7);
+    var n1 = file_read_all(_tp("stiva_cp_dir/dst/a.txt"), b1, 7);
     store8(b1 + n1, 0);
     assert_eq(streq(b1, "a"), 1, "a.txt copied");
     var b2 = alloc(8);
-    var n2 = file_read_all("/tmp/stiva_cp_dir/dst/sub/b.txt", b2, 7);
+    var n2 = file_read_all(_tp("stiva_cp_dir/dst/sub/b.txt"), b2, 7);
     store8(b2 + n2, 0);
     assert_eq(streq(b2, "b"), 1, "sub/b.txt copied (recursion)");
     return 0;
@@ -1863,14 +1914,14 @@ fn _test_runtime_copy_dir_recursive() {
 # (regression for the is_dir(cstr) bug — a dir source must land as a tree).
 fn _test_runtime_copy_into_container_dir() {
     test_group("runtime_copy_into_container_dir");
-    sys_mkdir("/tmp/stiva_cp_ind", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_ind/rootfs", 0x1ED);
-    sys_mkdir("/tmp/stiva_cp_ind/srcdir", 0x1ED);
-    file_write_all("/tmp/stiva_cp_ind/srcdir/x.txt", "xyz", 3);
-    assert_eq(copy_into_container("/tmp/stiva_cp_ind/rootfs",
-        "/tmp/stiva_cp_ind/srcdir", "/app/data"), 0, "dir copy ok");
+    sys_mkdir(_tp("stiva_cp_ind"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_ind/rootfs"), 0x1ED);
+    sys_mkdir(_tp("stiva_cp_ind/srcdir"), 0x1ED);
+    file_write_all(_tp("stiva_cp_ind/srcdir/x.txt"), "xyz", 3);
+    assert_eq(copy_into_container(_tp("stiva_cp_ind/rootfs"),
+        _tp("stiva_cp_ind/srcdir"), "/app/data"), 0, "dir copy ok");
     var buf = alloc(16);
-    var n = file_read_all("/tmp/stiva_cp_ind/rootfs/app/data/x.txt", buf, 15);
+    var n = file_read_all(_tp("stiva_cp_ind/rootfs/app/data/x.txt"), buf, 15);
     store8(buf + n, 0);
     assert_eq(streq(buf, "xyz"), 1, "nested file copied into rootfs");
     return 0;
@@ -1880,10 +1931,10 @@ fn _test_runtime_copy_into_container_dir() {
 # as_u64 (which returns None for negatives) — regression for the sign guard.
 fn _test_parse_bundle_negative_limits() {
     test_group("parse_bundle_negative_limits");
-    var dir = "/tmp/stiva_oci_neg";
+    var dir = _tp("stiva_oci_neg");
     sys_mkdir(dir, 0x1ED);
     var cfg = "{\"process\":{\"args\":[\"/bin/true\"],\"user\":{\"uid\":-1}},\"linux\":{\"resources\":{\"memory\":{\"limit\":-1},\"pids\":{\"limit\":-5}}}}";   #skip-lint
-    file_write_all("/tmp/stiva_oci_neg/config.json", cfg, strlen(cfg));
+    file_write_all(_tp("stiva_oci_neg/config.json"), cfg, strlen(cfg));
     var c: ContainerConfig = parse_bundle(dir);
     assert_eq(c.rootless, 0, "negative uid -> not rootless");
     assert_eq(c.memory_limit, 0, "negative memory -> default 0");
@@ -2354,6 +2405,9 @@ fn _test_lib_config_custom_values() {
 # Runs every case in stiva.tcyr, and returns the failure count as the exit status.
 fn main() {
     alloc_init();
+    _tp_open();
+    _test_image_field_layout();
+    _test_run_field_layout();
     # error + oci
     _test_error_names();
     _test_oci_version();
@@ -2433,6 +2487,7 @@ fn main() {
     _test_parse_port_mappings_invalid();
     _test_parse_port_mappings_overflow();
     _test_parse_port_mappings_multiple();
+    _test_proc_status_field();
     _test_rootless_runtime_probes();
     # image + registry
     _test_registry_media_types();
@@ -2539,8 +2594,9 @@ fn main() {
     _test_lib_default_config();
     _test_lib_config_custom_values();
     # image index
+    _tp_close();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

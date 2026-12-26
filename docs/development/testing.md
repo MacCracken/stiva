@@ -15,7 +15,7 @@ cyrius test tests/stiva.tcyr
 # Benchmarks
 cyrius bench tests/stiva.bcyr
 
-# Fuzz: 18 parsers in forked batches, in plain and poisoned-allocator modes
+# Fuzz: 21 targets in forked batches, in plain and poisoned-allocator modes
 cyrius fuzz tests/stiva.fcyr
 cyrius fuzz --poison tests/stiva.fcyr
 
@@ -26,11 +26,13 @@ cyrius test --aarch64 tests/
 A crash or a hang in `cyrius fuzz` fails the run and leaves its input at
 `build/fuzz-crash-<target>.bin`. `STIVA_FUZZ_ROUNDS` sets how long it runs.
 
-⚠ Tests use fixed `/tmp` paths, so two runs at once interfere, on one architecture or across two.
+What a unit writes goes under one `/tmp/stiva-test-<pid>-<n>`, made by `_tp_open` in `tests/scratch.cyr`
+and removed at the end, which the unit asserts. Name a path with `_tp("…")` and never as a fixed
+`/tmp/…`: two runs at once used to meet there, on one architecture or across two.
 
-**2892 tests** across `tests/*.tcyr`: `stiva.tcyr` (667), `runpath.tcyr` (902),
-`registry.tcyr` (444), `store.tcyr` (387), `mgmt.tcyr` (354), `convert.tcyr` (138).
-Plus **164** CLI smoke assertions, **21** fuzz targets and **16** benchmarks.
+**3518 tests** across `tests/*.tcyr`: `stiva.tcyr` (761), `runpath.tcyr` (1151),
+`registry.tcyr` (486), `store.tcyr` (515), `mgmt.tcyr` (467), `convert.tcyr` (138).
+Plus **256** CLI smoke assertions, **21** fuzz targets and **16** benchmarks.
 
 > These are **assertions**, not test functions — `lib/assert.cyr` increments a
 > global counter per `assert*()` call and `assert_summary()` prints it.
@@ -83,12 +85,12 @@ many small tests.)
 
 | File | Focus |
 |------|-------|
-| `tests/stiva.tcyr` (667) | the per-module unit tests — every ported module's `#[cfg(test)]` cases (error, oci, intents, audit, convert, network, image, registry, storage, build, runtime, container, mcp, …) |
-| `tests/registry.tcyr` (421) | the registry client: auth challenge/token cache, manifest resolution, streamed blob fetch with digest verification, blob upload + manifest PUT, discovery. Includes 6 `src/` modules |
-| `tests/runpath.tcyr` (363) | the synchronous **run path** + image store: `generate_spec`, `build_sandbox` (backend cascade / min-score), `exec_container`, `exec_in_container`, `send_signal`, cgroup resolve/quota/limits, security scoring, image store round-trips (real `import`→`index.json`→reconstruct→`remove`/`gc`/`tag`), `scan_output` over kavach's externalization gate, and `container_manager_diff` |
-| `tests/mgmt.tcyr` (326) | orchestration/management: `ansamblu` (TOML parse, DAG ordering, rolling update, scale), `fleet` scheduling + accelerator placement, `cron`, `agent` registration records, `health` policies |
-| `tests/store.tcyr` (304) | **group A**, the store/layout/archive surface: `imagelayout` (OCI config/manifest serde, index descriptors, `_il_parse_full_ref`, platform passthrough), tar hardening (perms, long-name, base-256, traversal/symlink/DoS), OCI whiteouts, `oci-archive`/`docker-archive` save+load, overlay/volume mounts, blob-store integrity. Includes only 6 `src/` modules (error, oci, image, registry, storage, imagelayout) |
-| `tests/convert.tcyr` (116) | `dockerfile_to_toml` (all instruction arms) and `compose_yaml_to_toml`: the four oracle fixtures, BTreeMap-order parity at all five sorted sites, every per-field arm, the `Ok("")` cases, one test per construct bayan rejects, and one per finding from the v3.0.6 adversarial review. Includes only 2 `src/` modules (error, convert) — the cheapest unit here |
+| `tests/stiva.tcyr` (761) | the per-module unit tests — every ported module's `#[cfg(test)]` cases (error, oci, intents, audit, convert, network, image, registry, storage, build, runtime, container, mcp, …) |
+| `tests/registry.tcyr` (486) | the registry client: auth challenge/token cache, manifest resolution, streamed blob fetch with digest verification, blob upload + manifest PUT, discovery. Includes 7 `src/` modules (error, oci, image, registry, storage, imagelayout, build) |
+| `tests/runpath.tcyr` (1151) | the synchronous **run path** + image store: `generate_spec`, `build_sandbox` (backend cascade / min-score), `exec_container`, `exec_in_container`, `send_signal`, cgroup resolve/quota/limits, security scoring, image store round-trips (real `import`→`index.json`→reconstruct→`remove`/`gc`/`tag`), `scan_output` over kavach's externalization gate, and `container_manager_diff` |
+| `tests/mgmt.tcyr` (467) | orchestration/management: `ansamblu` (TOML parse, DAG ordering, rolling update, scale), `fleet` scheduling + accelerator placement, `cron`, `agent` registration records, `health` policies |
+| `tests/store.tcyr` (515) | **group A**, the store/layout/archive surface: `imagelayout` (OCI config/manifest serde, index descriptors, `_il_parse_full_ref`, platform passthrough), tar hardening (perms, long-name, base-256, traversal/symlink/DoS), OCI whiteouts, `oci-archive`/`docker-archive` save+load, overlay/volume mounts, blob-store integrity, several processes at one store. Includes only 6 `src/` modules (error, oci, image, registry, storage, imagelayout) |
+| `tests/convert.tcyr` (138) | `dockerfile_to_toml` (all instruction arms) and `compose_yaml_to_toml`: the four oracle fixtures, BTreeMap-order parity at all five sorted sites, every per-field arm, the `Ok("")` cases, one test per construct bayan rejects, and one per finding from the v3.0.6 adversarial review. Includes only 2 `src/` modules (error, convert) — the cheapest unit here |
 
 Run one group by grepping its `test_group("...")` label, or run everything with
 `cyrius test tests/`.
@@ -97,7 +99,7 @@ Run one group by grepping its `test_group("...")` label, or run everything with
 
 A `.tcyr` file cannot include `main.cyr` — it has its own entry point. CLI coverage
 therefore lives in `./scripts/cli-smoke.sh`, which drives the **built binary** and
-asserts on its stdout, stderr and exit code (164 assertions). Anything that only
+asserts on its stdout, stderr and exit code (256 assertions). Anything that only
 exists in `main.cyr` — flag registration, verb dispatch, usage strings, exit codes —
 is covered there or not at all. CI runs it against the default binary and the `--dce`
 one `release.yml` ships.
@@ -114,31 +116,42 @@ filter.
 script is what catches this — it is how `stiva cron ls` dispatching to `completions`
 was found.
 
-## Writing tests under the cycc struct-id miscompile
+## Writing tests that can fail
 
-The struct-id 20/21 ↔ SIMD-sentinel miscompile was **last verified live at 6.4.78 and has
-not been re-verified at the current 6.7.18 pin — assume live**: a typed
-`var x: T = p; x.field` can silently read garbage, and it varies per function *and*
-per compilation unit. Two consequences for tests:
+- **A probe certifies the exact expression it runs, in the exact function it runs in.** Green in one
+  unit proves nothing about another.
+- **Prefer assertions that reconstruct a value from a second source** over assertions that read it
+  back the way the code under test does. The latter reads the same garbage and passes.
 
-- **A probe certifies the exact expression it runs, in the exact function it runs in.**
-  Green in one unit shape proves nothing about another.
-- **Prefer assertions that reconstruct a value from a second source** over assertions
-  that read it back the way the code under test does — the latter reads the same
-  garbage and passes.
+Both come from a compiler fault that made typed struct reads wrong in silence
+([architecture note 001](../architecture/001-cycc-struct-id-miscompile.md)). It is fixed, and
+`tests/field_layout.cyr` and `tests/field_layout_run.cyr` hold it. Each test unit that has the structs
+includes them, so the check runs in every such set of modules.
 
-Note also that stdout is buffered: a test-group header can flush while later
+- **Hold the lock, then start the other process** (`tests/at_once.cyr`), and assert that it waits.
+  Starting eight at once and hoping that they meet is a second test, not the first.
+- **Assert that a child runs what the test is about** before asking anything of it, and stop waiting for
+  one that has ended. An ended process answers some questions as the running one would.
+- **Count what the code did.** A figure taken from memory use or from `/proc` moves with every other
+  process on the machine, and one that divided by the cost of a `/proc` scan failed beside another container.
+- **A copy of a host program keeps the program's name.** On Ubuntu 26.04 one program is all of coreutils,
+  and it goes by its file name: a copy of `sleep` under another name ends at once.
+- **Kill through `_tp_kill`** (`tests/scratch.cyr`). A container without a process has pid -1, and
+  `kill(-1, 9)` ends every process of the user.
+
+Stdout is buffered: a test-group header can flush while later
 assertions have not, which makes "the last line printed" a misleading indicator of
 where a crash happened.
 
 ## Coverage
 
-**Uncoverable without root**: Linux mount syscalls, overlay mounts, veth creation,
-live namespace entry. **Not yet implemented**: CRIU checkpoint/restore (roadmap v3.4.1).
+**Uncoverable without root**: veth creation. A user namespace of its own may mount, so the smoke's "an
+overlay rootfs" group runs in one, and its "exec" group enters a live container's namespaces. **Not yet
+implemented**: CRIU checkpoint/restore (roadmap v3.4.1).
 
 ## Linux-Only Code
 
-Linux-only code (overlay mounts, veth creation, bind mounts) cannot be tested without root. These paths are tested for:
+The unit tests do not need the right to mount (overlay and bind mounts, veth creation). They test these paths for:
 - Directory creation (works without root)
 - Error handling (mount failure returns proper error)
 - Command construction (verify args without executing)

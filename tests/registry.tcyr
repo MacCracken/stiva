@@ -1,8 +1,6 @@
 # stiva test suite — registry client (roadmap §B)
 #
-# Split from tests/store.tcyr with the IDENTICAL 6-module include set: the same
-# closure means the same struct-id assignment (no new unit shape to re-verify
-# against the open cycc 20/21 bug), while keeping store.tcyr's budget flat.
+# Split from tests/store.tcyr, with the same modules and build.cyr, to keep store.tcyr's budget flat.
 #
 # Covers: the manifest-list/platform JSON parsers, registry URL construction,
 # and the bearer token cache. Every test here is OFFLINE — no socket is opened.
@@ -19,12 +17,13 @@ include "src/image.cyr"
 include "src/registry.cyr"
 include "src/storage.cyr"
 include "src/imagelayout.cyr"
-# build.cyr lives here, not only in stiva.tcyr, for two reasons: its driver
-# needs exactly this 6-module set and nothing more, and the canned transport
-# below is the only way to exercise `build`'s pull-a-remote-base branch without
-# a network. It also puts the driver in the 6-module unit shape the cycc 20/21
-# miscompile is known to bite, which the 26-module unit would not prove.
+# build.cyr lives here, not only in stiva.tcyr: its driver needs exactly the modules above, and the
+# canned transport below is the only way to exercise `build`'s pull-a-remote-base branch without
+# a network.
 include "src/build.cyr"
+include "tests/scratch.cyr"
+include "tests/field_layout.cyr"
+include "tests/at_once.cyr"
 
 # Substring-present helper (this stdlib strstr returns a 0-based INDEX, -1 absent).
 fn _rg_contains(hay, needle) {
@@ -37,11 +36,6 @@ fn _rg_contains(hay, needle) {
 # surfaces the 401 challenge in a real response's headers. A scripted transport
 # makes the oracle's wiremock cases (rust-old/src/registry.rs:1591-2503)
 # portable to a suite that never opens a connection.
-#
-# The context uses byte offsets rather than a struct, mirroring the src rule —
-# a test-only type would perturb struct-id assignment in this unit just as
-# readily as a src one, and this is the 6-module shape the cycc 20/21 bug is
-# known to bite.
 #
 #   RG_CTX_ROUTES  @0  — vec, flattened 4-tuples: method, url_substr, status, body
 #   RG_CTX_LOG     @8  — vec of "METHOD url" cstrs, in call order
@@ -201,14 +195,7 @@ fn _rg_client(ctx) {
     return c;
 }
 
-# A ref for reg.test/library/alpine:latest.
-# NOTE: there is deliberately NO shared ref helper. In this 6-module unit under
-# cycc 6.4.77, an ImageRef obtained from a WRAPPER function reads back as
-# garbage — the struct-id 20/21 miscompile, still live and still
-# context-dependent (traced: correct inside image_ref_new, garbage at the
-# wrapper's caller; both the direct-return and return-via-local forms fail).
-# Constructing it inline in each test is the form that provably works here.
-# Do not "tidy" these into a shared helper.
+# Each test builds its ref for reg.test/library/alpine:latest inline.
 
 # Parse a JSON cstr into a bayan value graph.
 fn _rg_parse(s) {
@@ -621,9 +608,8 @@ fn _test_rg_auth_flow_success() {
       scope, 0);
     assert_eq(r, 0, "always-401 script fails");
     # But the token WAS cached, so a subsequent call skips the probe.
-    # Key built from a LITERAL, deliberately not from the ref: if the client
-    # ever computes its key from a miscompiled field read, this must FAIL
-    # rather than match the same garbage.
+    # Key built from a LITERAL, deliberately not from the ref: a wrong read of the
+    # ref must FAIL here rather than match itself.
     var key = _reg_cache_key("reg.test", "repository:library/alpine:pull");
     assert_neq(_reg_get_cached_token(c, key), 0, "token cached under the expected key");
     return 0;
@@ -1010,7 +996,7 @@ fn _test_rg_resolve_manifest_direct() {
 # ══ Inc-6: streaming blob fetch ══════════════════════════
 
 fn _rg_blob_store(name) {
-    var root = _reg_cat2("/tmp/stiva-rgblob-", name);
+    var root = _reg_cat2(_tp("stiva-rgblob-"), name);
     _stor_remove_dir_all(root);
     return image_store_new(root);
 }
@@ -1267,6 +1253,28 @@ fn _test_rg_pull_image() {
     # And it is listable.
     var listed = image_store_list(store);
     assert_eq(vec_len(listed), 1, "one image in the index");
+    return 0;
+}
+
+# A pull stores its blobs long before the index names them, and a `gc`, a `prune` or an `rmi` of
+# another image in that time used to sweep them.
+fn _test_rg_pull_holds_its_blobs() {
+    test_group("rg_pull_holds_its_blobs");
+    var s = _rg_pull_setup("pullheld");
+    var c = load64(s + 8);
+    var store = load64(s + 16);
+    var ref = image_ref_new("reg.test", "library/alpine", "latest", 0);
+    var lock = _il_lock_index(store);
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (image_store_pull(c, store, ref) == 0) { sys_exit_group(0); }
+        sys_exit_group(1);
+    }
+    assert_eq(_ao_blobs_are_held(store, pid), 1, "a sweep beside it takes nothing");
+    _img_unlock(lock);
+    assert_eq(_ao_exit_code(pid), 1, "and the pull ends well");
+    var image = image_store_find(store, "reg.test/library/alpine:latest");
+    assert_eq(_ao_is_complete(store, image), 1, "with the image whole");
     return 0;
 }
 
@@ -1601,8 +1609,21 @@ fn _test_rg_same_origin() {
       "443 is https's default port, so this is the same origin");
     assert_eq(_reg_same_origin("https://reg.test:8443/v2/x", "https://reg.test"), 0,
       "another port is another origin");
-    assert_eq(_reg_same_origin("https://reg.test#.evil.example/x", "https://reg.test"), 0,
-      "the gate reads a URL as sandhi connects to it");
+    # An authority ends at the first '/', '?' or '#' (RFC 3986, section 3.2), so both of these name
+    # reg.test. Through 1.14.0 sandhi read past the '#' and connected to the longer name, and this
+    # one was refused. The host here is what sandhi connects to.
+    var frag = "https://reg.test#.evil.example/x";
+    assert_eq(streq(sandhi_url_host(sandhi_url_parse(frag)), "reg.test"), 1, "'#' ends the authority");
+    assert_eq(_reg_same_origin(frag, "https://reg.test"), 1, "so it is the registry's own");
+    assert_eq(_reg_same_origin("https://reg.test?.evil.example/x", "https://reg.test"), 1, "as '?' does");
+    # And the ones that name another host, however much of the registry's name they carry.
+    assert_eq(_reg_same_origin("https://evil.example#.reg.test/x", "https://reg.test"), 0, "before '#'");
+    assert_eq(_reg_same_origin("https://evil.example#@reg.test/", "https://reg.test"), 0, "'@' after '#'");
+    assert_eq(_reg_same_origin("https://evil.example?@reg.test/", "https://reg.test"), 0, "or after '?'");
+    assert_eq(_reg_same_origin("https://reg.test@evil.example/x", "https://reg.test"), 0, "userinfo");
+    assert_eq(_reg_same_origin("https://reg.test:443@evil.example/x", "https://reg.test"), 0,
+      "userinfo that looks like a port");
+    assert_eq(_reg_same_origin("https://reg.test\\@evil.example/x", "https://reg.test"), 0, "a backslash");
     assert_eq(_reg_same_origin("https://evil.test/v2/x", "https://reg.test"), 0, "different host");
     assert_eq(_reg_same_origin("http://reg.test/v2/x", "https://reg.test"), 0,
       "scheme downgrade is a different origin");
@@ -1612,6 +1633,88 @@ fn _test_rg_same_origin() {
     assert_eq(_reg_same_origin(0, "https://reg.test"), 0, "null is not same");
     return 0;
 }
+
+# A server on 127.0.0.1 that answers one request with `head` and then one byte every 20 ms for four
+# seconds, or with nothing at all when `head` is 0. Sets `_rg_drip_pid`. Returns the port.
+var _rg_drip_pid = 0;
+
+fn _rg_drip_server(head) {
+    var st, fd = tcp_socket();
+    if (is_err(st) == 1) { return 0; }
+    sock_bind(fd, INADDR_LOOPBACK(), 0);
+    sock_listen(fd, 4);
+    var sa = alloc(16);
+    var sl = alloc(8);
+    store32(sl, 16);
+    sys_getsockname(fd, sa, sl);
+    var port = load8(sa + 2) * 256 + load8(sa + 3);
+    _rg_drip_pid = sys_fork();
+    if (_rg_drip_pid == 0) {
+        var at, c = sock_accept(fd);
+        if (is_err(at) == 1) { sys_exit_group(1); }
+        var buf = alloc(4096);
+        sys_read(c, buf, 4096);
+        if (head == 0) { sleep_ms(4000); sys_exit_group(0); }
+        sys_write(c, head, strlen(head));
+        var i = 0;
+        while (i < 200) {
+            if (sys_write(c, "a", 1) != 1) { sys_exit_group(0); }
+            sleep_ms(20);
+            i = i + 1;
+        }
+        sys_exit_group(0);
+    }
+    sock_close(fd);
+    return port;
+}
+
+fn _rg_drip_end() {
+    var status = alloc(8);
+    _tp_kill(_rg_drip_pid);
+    sys_waitpid(_rg_drip_pid, status, 0);
+    return 0;
+}
+
+# A server that keeps the connection alive a byte at a time is held to the deadline, in the headers
+# as in the body: no single read ever waits long enough for the I/O timeout.
+fn _test_rg_slow_headers_meet_the_deadline() {
+    test_group("rg_slow_headers_meet_the_deadline");
+    var http_ms = _REG_HTTP_TOTAL_MS;
+    var blob_ms = _REG_BLOB_TOTAL_MS;
+    _REG_HTTP_TOTAL_MS = 400;
+    _REG_BLOB_TOTAL_MS = 400;
+    var c = registry_client_new();
+    var head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Slow: ";
+
+    var url = _reg_cat2(_reg_cat2("http://127.0.0.1:", _reg_uint_str(_rg_drip_server(head))), "/v2/");
+    var began = mono_now_ns();
+    var r = _reg_send(c, "GET", url, 0, 0, 0);
+    var ms = (mono_now_ns() - began) / 1000000;
+    _rg_drip_end();
+    assert(sandhi_http_err_kind(r) != SANDHI_OK, "a request fails");
+    assert(ms >= 380 && ms < 2500, "at the deadline");
+
+    url = _reg_cat2(_reg_cat2("http://127.0.0.1:", _reg_uint_str(_rg_drip_server(0))), "/v2/");
+    began = mono_now_ns();
+    r = _reg_send(c, "GET", url, 0, 0, 0);
+    ms = (mono_now_ns() - began) / 1000000;
+    _rg_drip_end();
+    assert(sandhi_http_err_kind(r) != SANDHI_OK, "so does one to a silent server");
+    assert(ms >= 380 && ms < 2500, "at the deadline as well");
+
+    url = _reg_cat2(_reg_cat2("http://127.0.0.1:", _reg_uint_str(_rg_drip_server(head))), "/v2/blob");
+    began = mono_now_ns();
+    var d = _reg_download(c, url, &_rg_drop_sink, 0, 0);
+    ms = (mono_now_ns() - began) / 1000000;
+    _rg_drip_end();
+    assert(sandhi_download_err(d) != SANDHI_OK, "a download fails");
+    assert(ms >= 380 && ms < 2500, "at the deadline too");
+    _REG_HTTP_TOTAL_MS = http_ms;
+    _REG_BLOB_TOTAL_MS = blob_ms;
+    return 0;
+}
+
+fn _rg_drop_sink(ctx, data, len) { return 0; }
 
 fn _test_rg_push_no_token_to_foreign_location() {
     test_group("rg_push_no_token_to_foreign_location");
@@ -2225,8 +2328,8 @@ fn _bld_t_config_jv(store, image) {
 
 fn _test_bld_copy_dir_end_to_end() {
     test_group("build: copy a directory end to end");
-    var root = "/tmp/stiva-bld-e2e";
-    var ctx = "/tmp/stiva-bld-e2e-ctx";
+    var root = _tp("stiva-bld-e2e");
+    var ctx = _tp("stiva-bld-e2e-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2260,10 +2363,32 @@ fn _test_bld_copy_dir_end_to_end() {
     return 0;
 }
 
+# A build likewise, with no pull in it.
+fn _test_bld_holds_its_blobs() {
+    test_group("build: a sweep beside it takes nothing");
+    var ctx = _tp("stiva-bld-held-ctx");
+    var store = image_store_new(_tp("stiva-bld-held"));
+    assert(_bld_t_base(store) != 0, "base image built");
+    _bld_t_file(_stor_cat2(ctx, "/app"), "f", "content");
+    var src = "[image]\nbase = \"local/base:v1\"\nname = \"held\"\ntag = \"v1\"\n\n[[steps]]\ntype = \"copy\"\nsource = \"app\"\ndestination = \"/app\"\n";   #skip-lint
+    var spec = parse_build_spec(src);
+    var lock = _il_lock_index(store);
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (build_image(spec, store, 0, ctx) == 0) { sys_exit_group(0); }
+        sys_exit_group(1);
+    }
+    assert_eq(_ao_blobs_are_held(store, pid), 1, "its blobs are held");
+    _img_unlock(lock);
+    assert_eq(_ao_exit_code(pid), 1, "and it ends well");
+    assert_eq(_ao_is_complete(store, image_store_find(store, "local/held:v1")), 1, "with the image whole");
+    return 0;
+}
+
 fn _test_bld_diff_ids_are_uncompressed() {
     test_group("build: diff_ids are UNCOMPRESSED digests (oracle uses compressed)");
-    var root = "/tmp/stiva-bld-diffid";
-    var ctx = "/tmp/stiva-bld-diffid-ctx";
+    var root = _tp("stiva-bld-diffid");
+    var ctx = _tp("stiva-bld-diffid-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2281,9 +2406,7 @@ fn _test_bld_diff_ids_are_uncompressed() {
 
     # The decisive assertion: reconstruct the expected diff_id from a SECOND
     # source — gunzip the stored layer blob and hash the result — rather than
-    # reading back the value the driver wrote. Per the cycc 20/21 lesson, an
-    # assertion that reads a value the same way the code under test does will
-    # happily match the same garbage.
+    # reading back the value the driver wrote.
     var layers = _img_layers(img);
     var top: Layer = vec_get(layers, 1);
     var bp = _img_blob_path(image_store_root(store), top.digest);
@@ -2306,8 +2429,8 @@ fn _test_bld_diff_ids_are_uncompressed() {
 
 fn _test_bld_config_has_platform_and_fields() {
     test_group("build: config carries architecture/os (oracle omits both)");
-    var root = "/tmp/stiva-bld-cfg";
-    var ctx = "/tmp/stiva-bld-cfg-ctx";
+    var root = _tp("stiva-bld-cfg");
+    var ctx = _tp("stiva-bld-cfg-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2346,8 +2469,8 @@ fn _test_bld_config_has_platform_and_fields() {
 
 fn _test_bld_spec_workdir_beats_step() {
     test_group("build: [config].workdir wins over a workdir step");
-    var root = "/tmp/stiva-bld-wd";
-    var ctx = "/tmp/stiva-bld-wd-ctx";
+    var root = _tp("stiva-bld-wd");
+    var ctx = _tp("stiva-bld-wd-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2364,7 +2487,7 @@ fn _test_bld_spec_workdir_beats_step() {
 
 fn _test_bld_refuses_run_and_from_stage() {
     test_group("build: run and from_stage are refused, not faked");
-    var root = "/tmp/stiva-bld-refuse";
+    var root = _tp("stiva-bld-refuse");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     _bld_t_base(store);
@@ -2403,19 +2526,19 @@ fn _test_bld_source_traversal_refused() {
     assert_eq(_bld_source_is_safe(0), 0, "null");
 
     # And the driver actually enforces it.
-    var root = "/tmp/stiva-bld-trav";
+    var root = _tp("stiva-bld-trav");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     _bld_t_base(store);
     var src = "[image]\nbase = \"local/base:v1\"\nname = \"t\"\ntag = \"v1\"\n\n[[steps]]\ntype = \"copy\"\nsource = \"../../../etc/hostname\"\ndestination = \"/x\"\n";   #skip-lint
-    assert_eq(build_image(parse_build_spec(src), store, 0, "/tmp/stiva-bld-trav-ctx"), 0, "traversal refused");
+    assert_eq(build_image(parse_build_spec(src), store, 0, _tp("stiva-bld-trav-ctx")), 0, "traversal refused");
     return 0;
 }
 
 fn _test_bld_symlink_traversal_refused() {
     test_group("build: a copy source may not traverse a symlink");
-    var ctx = "/tmp/stiva-bld-symlink-ctx";
-    var out = "/tmp/stiva-bld-symlink-out";
+    var ctx = _tp("stiva-bld-symlink-ctx");
+    var out = _tp("stiva-bld-symlink-out");
     _stor_remove_dir_all(ctx);
     _stor_remove_dir_all(out);
     _stor_mkdir_p(_stor_cat2(out, "/inner"));
@@ -2492,8 +2615,8 @@ fn _test_bld_dest_prefix() {
 
 fn _test_bld_cache_reuse() {
     test_group("build: the layer cache is reused and carries the diff_id");
-    var root = "/tmp/stiva-bld-cache";
-    var ctx = "/tmp/stiva-bld-cache-ctx";
+    var root = _tp("stiva-bld-cache");
+    var ctx = _tp("stiva-bld-cache-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2528,8 +2651,8 @@ fn _test_bld_cache_reuse() {
 
 fn _test_bld_cache_invalidates_on_context_change() {
     test_group("build: editing the context invalidates the cached layer");
-    var root = "/tmp/stiva-bld-stale";
-    var ctx = "/tmp/stiva-bld-stale-ctx";
+    var root = _tp("stiva-bld-stale");
+    var ctx = _tp("stiva-bld-stale-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2597,7 +2720,7 @@ fn _test_bld_cache_invalidates_on_context_change() {
 
 fn _test_bld_source_fingerprint_discriminates() {
     test_group("build: the copy-source fingerprint discriminates");
-    var ctx = "/tmp/stiva-bld-fp-ctx";
+    var ctx = _tp("stiva-bld-fp-ctx");
     _stor_remove_dir_all(ctx);
     _bld_t_file(_stor_cat2(ctx, "/d"), "a", "one");
     var fp1 = _bld_source_fingerprint(ctx, "d");
@@ -2622,8 +2745,8 @@ fn _test_bld_source_fingerprint_discriminates() {
 
 fn _test_bld_cache_ignores_garbage_entry() {
     test_group("build: a garbage cache entry is a miss, not an escape");
-    var root = "/tmp/stiva-bld-badcache";
-    var ctx = "/tmp/stiva-bld-badcache-ctx";
+    var root = _tp("stiva-bld-badcache");
+    var ctx = _tp("stiva-bld-badcache-ctx");
     _stor_remove_dir_all(root);
     _stor_remove_dir_all(ctx);
     var store = image_store_new(root);
@@ -2651,7 +2774,7 @@ fn _test_bld_cache_ignores_garbage_entry() {
 
 fn _test_bld_missing_base_without_client() {
     test_group("build: an absent base with no registry client fails cleanly");
-    var root = "/tmp/stiva-bld-nobase";
+    var root = _tp("stiva-bld-nobase");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var src = "[image]\nbase = \"local/absent:v9\"\nname = \"n\"\ntag = \"v1\"\n";
@@ -2662,6 +2785,8 @@ fn _test_bld_missing_base_without_client() {
 # Runs every case in registry.tcyr, and returns the failure count as the exit status.
 fn main() {
     alloc_init();
+    _tp_open();
+    _test_image_field_layout();
     _test_rg_transport_seam();
     _test_rg_headers_fail_closed_on_crlf();
     _test_rg_http_opts_overrides_sandhi_defaults();
@@ -2711,6 +2836,7 @@ fn main() {
     _test_rg_blob_short_write_aborts();
     _test_rg_blob_error_status();
     _test_rg_pull_image();
+    _test_rg_pull_holds_its_blobs();
     _test_rg_pull_dedups_present_blobs();
     _test_rg_pull_refuses_foreign_layer();
     _test_rg_pull_partial_failure_leaves_no_image();
@@ -2725,6 +2851,7 @@ fn main() {
     _test_rg_push_quiet_precheck();
     _test_rg_push_reauths_on_401_from_put();
     _test_rg_same_origin();
+    _test_rg_slow_headers_meet_the_deadline();
     _test_rg_push_no_token_to_foreign_location();
     _test_rg_push_chunked_rejects_offorigin_relocation();
     _test_rg_push_token_still_sent_same_origin();
@@ -2749,6 +2876,7 @@ fn main() {
     _test_rg_index_dedup_digest_aware();
     _test_rg_index_dedup_tag_still_moves();
     _test_bld_copy_dir_end_to_end();
+    _test_bld_holds_its_blobs();
     _test_bld_diff_ids_are_uncompressed();
     _test_bld_config_has_platform_and_fields();
     _test_bld_spec_workdir_beats_step();
@@ -2763,8 +2891,9 @@ fn main() {
     _test_bld_source_fingerprint_discriminates();
     _test_bld_cache_ignores_garbage_entry();
     _test_bld_missing_base_without_client();
+    _tp_close();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

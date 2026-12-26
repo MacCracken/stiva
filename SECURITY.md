@@ -30,6 +30,7 @@ The security-relevant surface areas are:
 
 | Version | Supported |
 |---------|-----------|
+| 3.2.x   | Yes       |
 | 3.1.x   | Yes       |
 | 3.0.x   | Yes       |
 | 1.x     | Security fixes only |
@@ -46,32 +47,35 @@ If you discover a security vulnerability, please report it privately:
 
 ## What a container actually gets
 
-| Path | Seccomp | NO_NEW_PRIVS | PID namespace | Rootfs entry |
-|------|---------|--------------|---------------|--------------|
-| `stiva run`, OCI backend (the default where runc is present) | `basic` profile | yes | yes | runc |
-| `stiva run`, process backend | `basic` profile | yes | no | chroot + user and mount namespaces |
-| `stiva run -d` | `basic` profile | yes | ⛔ no | chroot + user and mount namespaces |
-| `stiva exec` | ⛔ **no** | yes | the container's | nsenter |
+`run` and `run -d` take the same path. The backend decides it, and `exec` is a path of its own.
 
-`scripts/cli-smoke.sh`'s "confinement" group reads these from inside the payload, except the `exec`
-row. The first row has held since kavach 3.14.4; through 3.14.3 a payload on the default path read
-`Seccomp: 0` and `NoNewPrivs: 0`, and its `mount` succeeded.
+| Path | Seccomp | NO_NEW_PRIVS | Namespaces of its own | Rootfs entry |
+|------|---------|--------------|-----------------------|--------------|
+| `stiva run`, `run -d`, OCI backend (the default where runc or crun is present) | `basic` profile | yes | user, mount, PID, network, UTS, IPC | runc or crun |
+| `stiva run`, `run -d`, process backend | `basic` profile | yes | user, mount, network. ⛔ It shares the host's PID, UTS and IPC | `pivot_root` |
+| `stiva exec` | ⛔ **no** | yes | joins every one the container has | `nsenter` |
+
+`scripts/cli-smoke.sh` reads the first two columns from inside the payload in its "confinement" group,
+except the `exec` row, and the namespaces from the host in "a detached container from another process".
+
+⚠ Through 3.2.0 `run -d` ran on the process backend whichever backend it was asked for, with every
+capability in a user namespace and on the host's PID namespace, and `exec` into it ran on the **host's
+network**, so it could reach a service bound to the host's loopback.
 
 The `basic` profile is kavach's exec filter, a deny list and not an allowlist. A payload calling
 `mount`, `unshare`, `ptrace`, `init_module`, `bpf` and the like is killed, and the container exits 159.
 
-**What else each path holds, measured from a payload under kavach 3.14.5:**
+**What else each path holds, measured rootless from a payload under kavach 3.14.10 and runc:**
 
-| Path | Capabilities | `/proc` |
-|------|--------------|---------|
-| `stiva run`, OCI backend | 12, `CapEff: 00000000a00405fb`: kavach's default, Docker's set less CAP_NET_RAW and CAP_MKNOD | masked, and `/proc/sys` read-only |
-| `stiva run`, process backend | ⛔ all of them, in a user namespace | none mounted |
-| `stiva run -d` | ⛔ all of them, in a user namespace | none mounted |
-| `stiva exec` | ⛔ all of them, in a user namespace | none mounted |
+| Path | Capabilities | `/proc` | `/dev` | A signal to a process of the caller's outside it |
+|------|--------------|---------|--------|-----|
+| OCI backend | 12, `CapEff: 00000000a00405fb`: kavach's default, Docker's set less CAP_NET_RAW and CAP_MKNOD | masked, and `/proc/sys` read-only | runc's | no such pid |
+| process backend | the same 12 | none mounted | kavach's own, if the image has a `/dev` | refused, EPERM (Landlock) |
+| `exec` | ⛔ all of them, in the container's user namespace | the container's | the container's | OCI: no such pid. Process: ⛔ delivered |
 
-The default foreground path is the bounded one. **`run -d` and the process backend are not**: their
-capabilities are held in a user namespace that owns nothing on the host, and they share the host's
-PID namespace. Prefer the OCI backend where that matters, and run stiva rootless where you can.
+crun 1.21 gives the same capabilities, namespaces and filter, and the same answer to a signal; its `/proc`
+and `/dev` were not compared. Prefer the OCI backend where the PID namespace matters, and run stiva
+rootless where you can.
 
 **Output scanning warns; it does not stop a foreground run.** A secret kavach recognises is replaced
 with `[REDACTED:…]` in the output and the stored log, and anything else flagged is printed with a
@@ -88,20 +92,23 @@ of CAP_SYS_ADMIN instead. An older libseccomp may skip more.
 ⛔ **Other things that are not there yet:**
 
 - **`exec` has no seccomp filter**: a process entering a container that has one runs without it
-  (roadmap v3.2.2).
-- **Landlock is not applied** on any path. stiva builds from `policy_basic()`, which carries no
-  Landlock rules, and nothing calls `policy_landlock_add`. Filesystem confinement comes from the
-  rootfs entry and the mount namespace.
+  (roadmap v3.2.3).
+- **No Landlock file rule is set** on any path: nothing calls `policy_landlock_add`. The process
+  backend's payload is in a Landlock domain, which kavach gives it whatever the policy says, and that
+  keeps it from signalling or opening `/proc/<pid>/root` of a process outside. It does not bound
+  files. Filesystem confinement comes from the rootfs entry and the mount namespace.
 - **Every container runs as root, and an image's `User` is not applied.** `user` is recorded and never
-  applied (roadmap v3.2.2), so an image built to run as `nobody` runs as root here, with a warning in
+  applied (roadmap v3.2.3), so an image built to run as `nobody` runs as root here, with a warning in
   the log. This is the largest gap left.
 - **Containers get no secrets**, and **no bind mounts**: `RuntimeSpec.mounts` is write-only (roadmap
-  v3.2.2).
-- **Containers have no network of their own** apart from rootless slirp4netns or pasta on `run -d`.
-  The bridge, NAT and DNS code has no caller (roadmap v3.3.1), and `build_sandbox` turns networking
-  off.
-- **stiva creates no per-container cgroup** (roadmap v3.2.1), so a payload's limits and stats are
-  those of whatever started it. `pause` and `update` refuse rather than act on a shared cgroup.
+  v3.2.3).
+- **A container's network namespace has nothing in it** but a loopback, unless slirp4netns or pasta is
+  installed and it is a rootless `run -d`. The bridge, NAT and DNS code has no caller (roadmap
+  v3.3.1), and `build_sandbox` turns networking off.
+- **stiva creates no per-container cgroup** (roadmap v3.2.2), so a payload's limits and stats are
+  those of whatever started it. `pause` and `update` refuse rather than act on a shared cgroup. runc
+  gives a container its own where the user's cgroup is delegated to them, as under
+  `systemd-run --user --scope` and not in an ordinary login shell. No `run` flag sets a limit on it yet.
 
 ## Security Practices
 

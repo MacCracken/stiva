@@ -1,0 +1,90 @@
+# As field_layout.cyr, for the structs of the modules that run, count and place containers. For the
+# units that have all of them.
+
+fn _test_run_field_layout() {
+    test_group("run_field_layout");
+    var i = 0;
+    if (_lay_words(1) != 0) { var inner = 7; i = inner; }
+
+    var er: ContainerExecResult = _lay_words(5);
+    assert_eq(er.exit_code, 1001, "ContainerExecResult.exit_code");
+    assert_eq(er.stdout, 1002, "ContainerExecResult.stdout");
+    assert_eq(er.stderr, 1003, "ContainerExecResult.stderr");
+    assert_eq(er.duration_ms, 1004, "ContainerExecResult.duration_ms");
+    assert_eq(er.timed_out, 1005, "ContainerExecResult.timed_out");
+
+    var cs: ContainerStats = _lay_words(5);
+    assert_eq(cs.memory_bytes, 1001, "ContainerStats.memory_bytes");
+    assert_eq(cs.memory_limit_bytes, 1002, "ContainerStats.memory_limit_bytes");
+    assert_eq(cs.cpu_usage_us, 1003, "ContainerStats.cpu_usage_us");
+    assert_eq(cs.pids_current, 1004, "ContainerStats.pids_current");
+    assert_eq(cs.pids_limit, 1005, "ContainerStats.pids_limit");
+
+    var ov: OverlayPaths = _lay_words(1);
+    assert_eq(ov.merged, 1001, "OverlayPaths.merged");
+
+    var node = _lay_words(6);
+    var n: FleetNode = node;
+    assert_eq(n.id, 1001, "FleetNode.id");
+    assert_eq(n.capacity, 1004, "FleetNode.capacity");
+    assert_eq(n.status, 1005, "FleetNode.status");
+
+    var cap = _lay_words(5);
+    var c: FleetNodeCapacity = cap;
+    assert_eq(c.max_containers, 1003, "FleetNodeCapacity.max_containers");
+    assert_eq(c.running_containers, 1004, "FleetNodeCapacity.running_containers");
+    assert_eq(c.accel_profiles, 1005, "FleetNodeCapacity.accel_profiles");
+    c.running_containers = c.running_containers + 1;
+    assert_eq(load64(cap + 24), 1005, "written where it was read");
+    assert_eq(load64(cap + 16), 1003, "and nothing beside it");
+
+    var dc: DeploymentConstraints = _lay_words(6);
+    assert_eq(dc.accel_req, 1005, "DeploymentConstraints.accel_req");
+    assert_eq(dc.accel_min_chips, 1006, "DeploymentConstraints.accel_min_chips");
+
+    var vm: VolumeMount = _lay_words(3);
+    assert_eq(vm.source, 1001, "VolumeMount.source");
+    assert_eq(vm.target, 1002, "VolumeMount.target");
+    assert_eq(vm.read_only, 1003, "VolumeMount.read_only");
+
+    var cc: Container = _lay_words(11);
+    assert_eq(cc.id, 1001, "Container.id");
+    assert_eq(cc.name, 1002, "Container.name");
+    assert_eq(cc.image_id, 1003, "Container.image_id");
+    assert_eq(cc.image_ref, 1004, "Container.image_ref");
+    assert_eq(cc.state, 1005, "Container.state");
+    assert_eq(cc.pid, 1006, "Container.pid");
+    assert_eq(cc.created_at, 1007, "Container.created_at");
+    assert_eq(cc.started_at, 1008, "Container.started_at");
+    assert_eq(cc.config, 1009, "Container.config");
+    assert_eq(cc.exit_status, 1010, "Container.exit_status");
+    assert_eq(cc.start_ticks, 1011, "Container.start_ticks");
+
+    var cf: ContainerConfig = _lay_words(25);
+    assert_eq(cf.name, 1001, "ContainerConfig.name");
+    assert_eq(cf.command, 1002, "ContainerConfig.command");
+    assert_eq(cf.env, 1003, "ContainerConfig.env");
+    assert_eq(cf.volumes, 1004, "ContainerConfig.volumes");
+    assert_eq(cf.ports, 1005, "ContainerConfig.ports");
+    assert_eq(cf.network, 1006, "ContainerConfig.network");
+    assert_eq(cf.memory_limit, 1007, "ContainerConfig.memory_limit");
+    assert_eq(cf.cpu_shares, 1008, "ContainerConfig.cpu_shares");
+    assert_eq(cf.max_pids, 1009, "ContainerConfig.max_pids");
+    assert_eq(cf.user, 1010, "ContainerConfig.user");
+    assert_eq(cf.workdir, 1011, "ContainerConfig.workdir");
+    assert_eq(cf.detach, 1012, "ContainerConfig.detach");
+    assert_eq(cf.stop_grace_ms, 1013, "ContainerConfig.stop_grace_ms");
+    assert_eq(cf.rootless, 1014, "ContainerConfig.rootless");
+    assert_eq(cf.secrets, 1015, "ContainerConfig.secrets");
+    assert_eq(cf.scan_policy, 1016, "ContainerConfig.scan_policy");
+    assert_eq(cf.timeout_ms, 1017, "ContainerConfig.timeout_ms");
+    assert_eq(cf.backend, 1018, "ContainerConfig.backend");
+    assert_eq(cf.min_isolation_score, 1019, "ContainerConfig.min_isolation_score");
+    assert_eq(cf.agent_id, 1020, "ContainerConfig.agent_id");
+    assert_eq(cf.domainname, 1021, "ContainerConfig.domainname");
+    assert_eq(cf.annotations, 1022, "ContainerConfig.annotations");
+    assert_eq(cf.seccomp_profile, 1023, "ContainerConfig.seccomp_profile");
+    assert_eq(cf.log_max_bytes, 1024, "ContainerConfig.log_max_bytes");
+    assert_eq(cf.log_max_files, 1025, "ContainerConfig.log_max_files");
+    return i - 7;
+}

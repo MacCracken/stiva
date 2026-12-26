@@ -1,0 +1,47 @@
+# What the tests of several processes at one store share. A child reports by its exit code, with
+# `sys_exit_group`, so that it runs nothing of the unit after its own part.
+
+# The exit code of the child `pid`, or 1000 when a signal ended it.
+fn _ao_exit_code(pid) {
+    var status = alloc(8);
+    sys_waitpid(pid, status, 0);
+    var st = load32(status);
+    if ((st & 127) != 0) { return 1000; }
+    return WEXITSTATUS(st);
+}
+
+# 1 when the child `pid` has not ended after 200 ms. One that waits for a lock never has, however
+# busy the machine is. One that does not wait has long ended.
+fn _ao_waits(pid) {
+    var status = alloc(8);
+    sleep_ms(200);
+    if (sys_waitpid(pid, status, 1) == 0) { return 1; }         # WNOHANG
+    return 0;
+}
+
+# 1 once a sweep of `store` is refused because the child `pid` is adding an image, or 0 if that has
+# not come after ten seconds. The caller holds the index lock, so the child gets as far as that and
+# stops: it has stored its blobs, and the index does not name them.
+fn _ao_blobs_are_held(store, pid) {
+    var tries = 0;
+    while (tries < 1000) {
+        if (_il_sweep(store, image_store_load_index(store)) == 0 - 2) { return _ao_waits(pid); }
+        sleep_ms(10);
+        tries = tries + 1;
+    }
+    return 0;
+}
+
+# 1 when every blob that `image` names is in `store`.
+fn _ao_is_complete(store, image) {
+    if (image == 0) { return 0; }
+    if (image_store_has_blob(store, _img_id(image)) == 0) { return 0; }
+    if (image_store_has_blob(store, _img_manifest_digest(image)) == 0) { return 0; }
+    var layers = _img_layers(image);
+    var i = 0;
+    while (i < vec_len(layers)) {
+        if (image_store_has_blob(store, _layer_digest(vec_get(layers, i))) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}

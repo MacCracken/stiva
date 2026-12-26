@@ -354,16 +354,12 @@ fn service_to_config(service_name, service, replica_index) {
         name = str_cstr(str_builder_build(sb));
     }
 
-    # ContainerConfig is defined in the sibling container.cyr; write its
-    # fields by their documented byte offsets (name=0, command=8, env=16,
-    # volumes=24, ports=32) rather than a cross-file struct annotation, which
-    # a standalone parse of this module cannot resolve.
-    var cfg = container_config_default();
-    store64(cfg, name);           # name
-    store64(cfg + 8, s.command);  # command
-    store64(cfg + 16, s.env);     # env
-    store64(cfg + 24, s.volumes); # volumes
-    store64(cfg + 32, s.ports);   # ports
+    var cfg: ContainerConfig = container_config_default();
+    cfg.name = name;
+    cfg.command = s.command;
+    cfg.env = s.env;
+    cfg.volumes = s.volumes;
+    cfg.ports = s.ports;
     return cfg;
 }
 

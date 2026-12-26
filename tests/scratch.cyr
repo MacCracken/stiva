@@ -1,0 +1,79 @@
+# Where a test unit keeps its files: one directory under /tmp that no other run has, gone when the
+# unit ends. The names a test gives are the names in it, so `../x` of one is still another.
+# And how it ends a process: `_tp_kill`, at the end.
+
+# Its path. Static, because a test may open an allocation scope and end it.
+var _tp_path[16];       # 128 bytes
+
+# Make the directory, before anything forks: a child that asked first would get one of its own.
+# mkdir makes it or fails, so a name that somebody else has is passed over.
+fn _tp_open() {
+    var n = 0;
+    while (n < 1000) {
+        var at = &_tp_path;
+        memcpy(at, "/tmp/stiva-test-", 16);
+        at = at + 16 + fmt_int_buf(getpid(), at + 16);
+        store8(at, 45);
+        at = at + 1 + fmt_int_buf(n, at + 1);
+        store8(at, 0);
+        if (sys_mkdir(&_tp_path, 448) == 0) { return 0; }
+        n = n + 1;
+    }
+    println("cannot make a directory in /tmp");
+    sys_exit_group(1);
+}
+
+fn _tp_root() { return &_tp_path; }
+
+# The path of `name` in it.
+fn _tp(name) {
+    var a = strlen(&_tp_path);
+    var b = strlen(name);
+    var p = alloc(a + b + 2);
+    memcpy(p, &_tp_path, a);
+    store8(p + a, 47);
+    memcpy(p + a + 1, name, b);
+    store8(p + a + 1 + b, 0);
+    return p;
+}
+
+# Unmount what is mounted under it: where a user may mount an overlay, a container's rootfs is one,
+# and tests leave containers.
+fn _tp_unmount() {
+    var buf = alloc(1048576);
+    var n = file_read_all("/proc/self/mounts", buf, 1048575);
+    var rl = strlen(&_tp_path);
+    var i = 0;
+    while (i < n) {
+        while (i < n && load8(buf + i) != 32) { i = i + 1; }      # past the source
+        var at = buf + i + 1;
+        i = i + 1;
+        while (i < n && load8(buf + i) != 32) { i = i + 1; }
+        store8(buf + i, 0);
+        if (strlen(at) > rl) {
+            if (memeq(at, &_tp_path, rl) == 1 && load8(at + rl) == 47) { sys_umount2(at, 2); }   # MNT_DETACH
+        }
+        while (i < n && load8(buf + i) != 10) { i = i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Remove it and all that the tests left there.
+fn _tp_close() {
+    test_group("nothing is left in /tmp");
+    _tp_unmount();
+    _stor_remove_dir_all(&_tp_path);
+    assert_eq(file_exists(&_tp_path), 0, "the unit's directory is gone");
+    return 0;
+}
+
+# SIGKILL to the one process `pid`. A fork that failed and a container that did not start both answer
+# -1, which kill(2) takes for every process the user has, and 0 for this test's group.
+fn _tp_kill(pid) {
+    if (pid <= 1) {
+        assert(0, "a process to end");
+        return 0;
+    }
+    return sys_kill(pid, 9);
+}

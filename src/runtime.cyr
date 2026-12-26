@@ -325,23 +325,18 @@ fn volume_mounts(volumes, rootless) {
             stiva_err_print(STIVA_ERR_STORAGE, _rt_cat2("invalid volume spec: ", spec));
             return 0;
         }
-        # storage.cyr VolumeMount layout is { source; target; read_only; } at
-        # offsets 0/8/16. Accessed via load64 to avoid a cross-module struct
-        # annotation (the standalone parse has no VolumeMount in scope).
-        var vsource = load64(vol + 0);
-        var vtarget = load64(vol + 8);
-        var vread_only = load64(vol + 16);
+        var vm: VolumeMount = vol;
 
         var options = vec_new();
         vec_push(options, "rbind");
-        if (vread_only == 1) {
+        if (vm.read_only == 1) {
             vec_push(options, "ro");
         }
         if (rootless == 1) {
             vec_push(options, "X-mount.idmap=");
         }
 
-        vec_push(mounts, spec_mount_new(vsource, vtarget, "bind", options));
+        vec_push(mounts, spec_mount_new(vm.source, vm.target, "bind", options));
         i = i + 1;
     }
     return mounts;
@@ -434,36 +429,28 @@ fn criu_available() {
 
 # ── Spec generation (rust-old: generate_spec) ─────────────────────
 # Build a RuntimeSpec from a Container + rootfs path. PURE + synchronous — no
-# kavach, no async. Reads container.cyr's Container/ContainerConfig via raw
-# load64 offsets (container.cyr is included AFTER runtime.cyr, so a cross-module
-# struct annotation isn't in scope — same load64 idiom volume_mounts uses for
-# VolumeMount). Returns a RuntimeSpec* on success, or 0 on an invalid volume.
-#
-#   Container layout:       config @ offset 64.
-#   ContainerConfig layout: command@8 env@16 volumes@24 memory_limit@48
-#     cpu_shares@56 max_pids@64 user@72 workdir@80 rootless@104 secrets@112
-#     scan_policy@120 timeout_ms@128 backend@136 min_isolation_score@144
-#     agent_id@152 domainname@160 seccomp_profile@176.
+# kavach, no async. Returns a RuntimeSpec* on success, or 0 on an invalid volume.
 fn generate_spec(container, rootfs) {
-    var config = load64(container + 64);
+    var cc: Container = container;
+    var config: ContainerConfig = cc.config;
 
-    var c_command = load64(config + 8);
-    var c_env = load64(config + 16);
-    var c_volumes = load64(config + 24);
-    var c_memory = load64(config + 48);
-    var c_cpu = load64(config + 56);
-    var c_maxpids = load64(config + 64);
-    var c_user = load64(config + 72);
-    var c_workdir = load64(config + 80);
-    var c_rootless = load64(config + 104);
-    var c_secrets = load64(config + 112);
-    var c_scan = load64(config + 120);
-    var c_timeout = load64(config + 128);
-    var c_backend = load64(config + 136);
-    var c_minscore = load64(config + 144);
-    var c_agent = load64(config + 152);
-    var c_domain = load64(config + 160);
-    var c_seccomp = load64(config + 176);
+    var c_command = config.command;
+    var c_env = config.env;
+    var c_volumes = config.volumes;
+    var c_memory = config.memory_limit;
+    var c_cpu = config.cpu_shares;
+    var c_maxpids = config.max_pids;
+    var c_user = config.user;
+    var c_workdir = config.workdir;
+    var c_rootless = config.rootless;
+    var c_secrets = config.secrets;
+    var c_scan = config.scan_policy;
+    var c_timeout = config.timeout_ms;
+    var c_backend = config.backend;
+    var c_minscore = config.min_isolation_score;
+    var c_agent = config.agent_id;
+    var c_domain = config.domainname;
+    var c_seccomp = config.seccomp_profile;
 
     # env: each (k,v) → "k=v". The env map is built with map_new (cstr keys) —
     # iterate via map_keys + map_get (mixing map_new_str keys would OOB-segfault).
@@ -854,8 +841,9 @@ fn _rt_cgroup_holds_only(base, pid) {
     return alone;
 }
 
-# 1 iff `pid`'s cgroup is the container's alone. stiva does not create per-container cgroups yet
-# (roadmap v3.2), so a payload normally shares one with the shell that started it.
+# 1 iff `pid`'s cgroup is the container's alone. stiva creates none for a container (roadmap v3.2.2),
+# so a payload shares one with whatever started it, unless the OCI runtime was able to make one: runc
+# does where the user's own cgroup is delegated to them, as under `systemd-run --user --scope`.
 #
 # ⛔ What is written to a cgroup applies to everything in it. Freezing a shared one froze the
 # operator's session, stiva included, and `update` set a container's limits on all of it.
@@ -885,6 +873,69 @@ fn unpause_container(pid) {
     return _rt_write_cgroup_file(pid, "cgroup.freeze", "0");
 }
 
+# Register kavach's backends, unless a caller has. A sandbox needs them and nothing else does, and
+# `kavach_init` also builds the output scanner's tables: 1.2 ms, where all of `stiva images` takes 0.5.
+fn _rt_kavach_ready() {
+    if (backend_is_registered(KavachBackend.PROCESS) == 0) { kavach_init(); }
+    return 0;
+}
+
+# Whether `b` starts its containers through an OCI runtime, which gets the rootfs in its config.json.
+#[must_use]
+fn _rt_backend_is_oci(b) {
+    if (b == KavachBackend.OCI || b == KavachBackend.GVISOR) { return 1; }
+    return 0;
+}
+
+# 1 when all of `s` is UTF-8.
+#[must_use]
+fn _rt_is_utf8(s) {
+    var n = strlen(s);
+    var i = 0;
+    while (i < n) {
+        var step = 1;
+        if (load8(s + i) >= 128) { step = _audit_utf8_len(s + i, n - i); }
+        if (step == 0) { return 0; }
+        i = i + step;
+    }
+    return 1;
+}
+
+# The longest path a rootfs may have: the kernel takes 4095 bytes, and runc goes by path to the devices
+# it makes, of which `//dev/urandom` is the longest.
+const _RT_MAX_OCI_ROOTFS = 4082;
+
+# The one path of the directory `path` that an OCI runtime takes for a rootfs, or 0 when it has none.
+#
+# A runtime works in its bundle, so a relative path means another place there. It also compares paths as
+# text, and refuses a rootfs spelled with `.`, `..`, a doubled or trailing slash or a symlink. A data
+# root may have any of these, and so may what the user made of a directory in it. The kernel knows the
+# path of what it opened, whatever was typed.
+#
+# It has none when the path is too long or goes through a directory this user may not search, both of
+# which a working directory below can hide, when it is not UTF-8, which config.json has to be, and where
+# /proc is not mounted.
+#[must_use]
+fn _rt_real_dir(path) {
+    # O_PATH, for which the stdlib has no name: opening needs no right to read the directory.
+    var fd = file_open(path, 0x200000 | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var real = alloc(4097);
+    var n = sys_readlink(_rt_cat2("/proc/self/fd/", _rt_int_to_cstr(fd)), real, 4096);
+    var here = alloc(STAT_BUFSZ);
+    var there = alloc(STAT_BUFSZ);
+    var stated = sys_fstat(fd, here);
+    file_close(fd);
+    if (n <= 0 || n > _RT_MAX_OCI_ROOTFS || stated != 0) { return 0; }
+    store8(real + n, 0);
+    # The kernel answers a text for a directory that has no path too: one that was removed ends in
+    # " (deleted)", which another may really be called.
+    if (sys_stat(real, there) != 0) { return 0; }
+    if (_stor_st_same_file(here, there) == 0) { return 0; }
+    if (_rt_is_utf8(real) == 0) { return 0; }
+    return real;
+}
+
 # ── Sandbox build (rust-old: build_sandbox) ───────────────────────
 # Assemble a kavach SandboxPolicy + SandboxConfig from a RuntimeSpec, create the
 # sandbox, and transition it to RUNNING. Returns the sandbox ptr, or 0 on
@@ -898,10 +949,10 @@ fn unpause_container(pid) {
 # in MB (bytes/1048576, truncating) and CPU in tenths-of-a-core ((shares*10)/1024)
 # rather than the oracle's f64 fractional cores. SandboxConfig has no secrets /
 # externalization setter in the dist, so scan_policy + secret injection are
-# roadmap v3.2.2. sandbox_create/exec return 0 (no error code) so their
-# failure
-# messages carry no "<e>"; sandbox_transition returns a code → kavach_err_name.
+# roadmap v3.2.3. sandbox_create/exec return 0 (no error code) so their
+# failure messages carry no "<e>"; sandbox_transition returns a code → kavach_err_name.
 fn build_sandbox(spec) {
+    _rt_kavach_ready();
     var sp: RuntimeSpec = spec;
     var policy = policy_basic();
 
@@ -958,7 +1009,17 @@ fn build_sandbox(spec) {
     # happens to exist on the host runs the host's copy. Needs kavach >= 3.9.1
     # for the SandboxConfig.rootfs field; before that stiva could not express it
     # through the API at all (roadmap §K).
-    if (sp.rootfs != 0) { config_rootfs(cfg, sp.rootfs); }
+    var rootfs = sp.rootfs;
+    if (rootfs != 0 && _rt_backend_is_oci(b) == 1) {
+        rootfs = _rt_real_dir(sp.rootfs);
+        if (rootfs == 0) {
+            stiva_err_print(STIVA_ERR_RUNTIME,
+              _rt_cat3("no absolute path to give an OCI runtime for the rootfs ", _img_printable(sp.rootfs),
+                " (it takes /proc, the right to search every directory above it, and at most 4082 bytes of UTF-8)"));
+            return 0;
+        }
+    }
+    if (rootfs != 0) { config_rootfs(cfg, rootfs); }
     # The image's declared environment (OCI `process.env`, parsed into
     # ContainerConfig.env and folded to "K=V" by generate_spec).
     #
@@ -995,7 +1056,7 @@ fn build_sandbox(spec) {
     # READER rather than trusting the setter.
     if (sp.workdir != 0) { config_workdir(cfg, sp.workdir); }
     # secret injection still needs a SandboxConfig setter kavach does not expose
-    # — roadmap v3.2.2. scan_policy reaches the gate in `exec_container`, through
+    # — roadmap v3.2.3. scan_policy reaches the gate in `exec_container`, through
     # `sandbox_exec_set_ext_policy`, NOT `config_externalization`, which kavach
     # stores and never reads. Through 3.1.3 this comment said so and nothing did.
 
@@ -1063,7 +1124,7 @@ fn _rt_is_command_line(command) {
 # WARN is where the gate redacts secrets, so a credential is still not released.
 #
 # ⚠ Redaction covers `secrets_redact_n`'s patterns and no more. Measured against kavach
-# 3.14.5: AWS and GitHub keys, JWTs, private keys, connection strings and SSNs are
+# 3.14.10: AWS and GitHub keys, JWTs, private keys, connection strings and SSNs are
 # replaced, and a card number or IBAN is printed with a warning, where it used to block.
 #[must_use]
 fn _rt_warn_policy() {
@@ -1167,6 +1228,128 @@ fn spawn_container(spec, log_path) {
     return handle;
 }
 
+# 1 when `status`, a /proc/<pid>/status, is that of pid 1 of a PID namespace directly under the
+# reader's: `NSpid` lists the pid in each, outermost first.
+#[must_use]
+fn _rt_status_is_ns_init(status) {
+    var line[512];                      # more than the 32 levels the kernel allows can fill
+    var n = _proc_status_field(status, "NSpid:", &line, 512);
+    var fields = 0;
+    var last = 0;
+    var i = 0;
+    while (i < n) {
+        if (_rt_is_ws(load8(&line + i)) == 1) { i = i + 1; continue; }
+        fields = fields + 1;
+        last = 0;
+        while (i < n && load8(&line + i) >= 48 && load8(&line + i) <= 57) {
+            last = last * 10 + load8(&line + i) - 48;
+            i = i + 1;
+        }
+        if (i < n && _rt_is_ws(load8(&line + i)) == 0) { return 0; }
+    }
+    if (fields == 2 && last == 1) { return 1; }
+    return 0;
+}
+
+# The pid of the container that the OCI runtime `runtime_pid` holds, or 0 while there is none: its
+# descendant that is pid 1 of a PID namespace of its own.
+#[must_use]
+fn _rt_container_init(runtime_pid) {
+    var entries = dir_list(str_from("/proc"));
+    var i = 0;
+    while (i < vec_len(entries)) {
+        var name = str_cstr(vec_get(entries, i));
+        i = i + 1;
+        if (_rt_all_digits(name) == 0) { continue; }
+        if (_rt_status_is_ns_init(_rt_cat3("/proc/", name, "/status")) == 0) { continue; }
+        if (is_descendant_of(atoi(name), runtime_pid) == 1) { return atoi(name); }
+    }
+    return 0;
+}
+
+# 1 while the container's first process is still the OCI runtime setting it up, on the host's root
+# filesystem or half confined. Its name changes when it execs the payload: until then runc calls it
+# `runc:[2:INIT]`, and a runtime that does not name it leaves it its own name.
+#[must_use]
+fn _rt_is_runtime_init(comm, runtime_comm) {
+    if (strlen(comm) >= 5) {
+        if (memeq(comm, "runc:", 5) == 1 || memeq(comm, "crun:", 5) == 1) { return 1; }
+    }
+    return streq(comm, runtime_comm);
+}
+
+# 1 once `init`, the first process of the container that the OCI runtime `runtime_pid` holds, runs
+# the payload. 0 while it is still the runtime's, and when either of the two has gone.
+#[must_use]
+fn _rt_init_is_payload(init, runtime_pid) {
+    var p: ProcessInfo = read_process_info(init);
+    var r: ProcessInfo = read_process_info(runtime_pid);
+    if (p == 0 || r == 0) { return 0; }
+    if (_rt_is_runtime_init(p.comm, r.comm) == 1) { return 0; }
+    return 1;
+}
+
+# 1 while `pid`, a process this one forked, has not executed its own program yet. On every backend
+# but the OCI one that is kavach confining it: what `exec` joins and a network helper attaches to is
+# not there yet. Its /proc/<pid>/exe is our program until then. A process that is exiting has none,
+# and its status will say what became of it. One that may not be read is not ours any more.
+#[must_use]
+fn _rt_is_before_exec(pid) {
+    var ours = alloc(STAT_BUFSZ);
+    var its = alloc(STAT_BUFSZ);
+    if (sys_stat("/proc/self/exe", ours) != 0) { return 0; }
+    var r = sys_stat(_rt_cat3("/proc/", _rt_int_to_cstr(pid), "/exe"), its);
+    if (r == 0 - ENOENT) { return 1; }
+    if (r != 0) { return 0; }
+    return _stor_st_same_file(its, ours);
+}
+
+# How long a detached container has to start before the spawn counts as failed.
+var _RT_SPAWN_DEADLINE_MS = 30000;
+
+# How often the most recent `_rt_spawned_payload` looked for its payload.
+var _rt_last_spawn_looks = 0;
+
+# The pid of a detached container's payload once it runs, for the record that exec, top, stop and
+# kill go by.
+#
+# On the OCI backend `spawned_pid` is the runtime, `runc run`, which stays outside the container:
+# `exec` could not enter anything through it, and a SIGKILL ended runc and left its container
+# running. So this looks for the payload and answers its pid on the host. Elsewhere the two are one
+# process.
+#
+# Returns `spawned_pid` as well when the container has ended already: the handle is reaped then and
+# holds its exit code. 0 when it did not start in time.
+fn _rt_spawned_payload(handle) {
+    var bundle = oci_spawned_bundle(handle);
+    var child = spawned_pid(handle);
+    var waited = 0;
+    _rt_last_spawn_looks = 0;
+    while (waited < _RT_SPAWN_DEADLINE_MS) {
+        _rt_last_spawn_looks = _rt_last_spawn_looks + 1;
+        if (spawned_try_wait(handle) != 0) { return child; }
+        if (bundle == 0) {
+            if (_rt_is_before_exec(child) == 0) { return child; }
+        } else {
+            var pid = _rt_container_init(child);
+            if (pid != 0 && _rt_init_is_payload(pid, child) == 1) {
+                # Only the runtime's start reads the bundle, which holds the payload's environment.
+                # kavach removes it when it reaps, and nobody does once this process has exited.
+                # The container's rootfs is stiva's own and not in it.
+                oci_cleanup_bundle(bundle);
+                return pid;
+            }
+        }
+        # A scan of /proc takes memory that is not given back, so a slow start is asked less often.
+        var step = 5;
+        if (bundle == 0) { step = 1; }
+        if (waited >= 200) { step = 100; }
+        sleep_ms(step);
+        waited = waited + step;
+    }
+    return 0;
+}
+
 # Run `spec` to completion in its sandbox. Returns a ContainerExecResult*, or 0 with the detail
 # printed.
 fn exec_container(spec) {
@@ -1225,7 +1408,7 @@ fn write_container_log(log_path, result) {
 # Verdict + finding count from the most recent scan_output call. The oracle
 # collapses QUARANTINE and BLOCK into one Err, and so does scan_output's 0;
 # these let a caller or a test tell them apart without a second sentinel.
-# Mirrors kavach's own sandbox_exec_last_scan_result idiom (kavach.cyr:8986).
+# Mirrors kavach's own sandbox_exec_last_scan_result idiom.
 var _rt_last_scan_verdict = 0;
 var _rt_last_scan_findings = 0;
 
@@ -1246,9 +1429,7 @@ fn scan_output_last_findings() { return _rt_last_scan_findings; }
 #
 #  1. There is no `ExternalizationGate` TYPE in lib/kavach.cyr — the Rust
 #     `ExternalizationGate::new()` + `gate.apply(res, policy) -> Result<..>`
-#     is the free function `gate_apply(exec_result, policy) -> ScanResult*`
-#     (lib/kavach.cyr:5131). The old "[ExternalizationGate handle unported]"
-#     note below was wrong: the surface has always been free functions.
+#     is the free function `gate_apply(exec_result, policy) -> ScanResult*`.
 #  2. `gate_apply` never returns a null sentinel; it reports through
 #     `ScanResult_verdict` and REWRITES the ExecResult's stdout/stderr in
 #     place when redacting. So we marshal in, apply, branch on the verdict,
@@ -1260,9 +1441,9 @@ fn scan_output_last_findings() { return _rt_last_scan_findings; }
 # exists at error.rs:63. Parity wins; 19 stays unused.
 #
 # NOT for `exec_container` — `sandbox_exec` already gate-applies one layer
-# down (lib/kavach.cyr:9026) and returns 0 on BLOCK/QUARANTINE, so scanning
-# its result would scan twice. This is for output that did NOT come through
-# sandbox_exec: `logs`, and `exec_in_container` once that lands.
+# down and returns 0 on BLOCK/QUARANTINE, so scanning its result would scan twice. This is
+# for output that did NOT come through sandbox_exec: `logs`, and
+# `exec_in_container` once that lands.
 #[must_use]
 fn scan_output(result, policy) {
     sakshi_info("scanning container output via externalization gate",
@@ -1274,16 +1455,14 @@ fn scan_output(result, policy) {
         return 0;
     }
 
-    # ContainerExecResult -> kavach ExecResult. Read by RAW OFFSET
-    # (exit_code@0 stdout@8 stderr@16 duration_ms@24 timed_out@32), not
-    # `var rr: ContainerExecResult = result`, per the cycc struct-id 20/21
-    # SIMD-sentinel workaround documented in CLAUDE.md.
+    # ContainerExecResult -> kavach ExecResult.
+    var rr: ContainerExecResult = result;
     var er = exec_result_new();
-    ExecResult_set_exit_code(er, load64(result));
-    ExecResult_set_stdout(er, load64(result + 8));
-    ExecResult_set_stderr(er, load64(result + 16));
-    ExecResult_set_duration_ms(er, load64(result + 24));
-    ExecResult_set_timed_out(er, load64(result + 32));
+    ExecResult_set_exit_code(er, rr.exit_code);
+    ExecResult_set_stdout(er, rr.stdout);
+    ExecResult_set_stderr(er, rr.stderr);
+    ExecResult_set_duration_ms(er, rr.duration_ms);
+    ExecResult_set_timed_out(er, rr.timed_out);
 
     var sr = gate_apply(er, policy);
     var verdict = ScanResult_verdict(sr);
@@ -1753,12 +1932,9 @@ fn _rt_take_file(path, cap) {
 # WHY STDERR GOES TO A FILE AND NOT A SECOND PIPE. Draining two pipes from one
 # thread deadlocks the moment either fills: a child that writes 64 KiB to stderr
 # before its first stdout byte blocks forever against a parent reading stdout.
-# The usual answer is poll/epoll, but stiva has no `sys_poll` wrapper on any
-# arch, and epoll's event struct is packed differently on x86_64 (data at +4,
-# stride 12) than on aarch64 (+8, stride 16) — while the AGNOS wrappers take a
-# different ARITY again (3-arg vs Linux's 4-arg), so an epoll drain would not
-# compile for the v3.2 AGNOS target and would introduce this tree's first
-# `#ifdef`. A regular file never blocks its writer, so none of that is needed.
+# The usual answer is poll/epoll. A regular file never blocks its writer, so
+# neither is needed, and the stdlib's `sys_epoll_ctl` takes three arguments on
+# AGNOS and four on Linux, which would be this tree's first `#ifdef`.
 # (Same reasoning, same shape, as kavach 3.9.2's `_oci_run`.)
 var _rt_last_exec_exit = 0;
 var _rt_last_exec_truncated = 0;
@@ -1898,14 +2074,6 @@ fn _exec_capture2(args, env, workdir, out_buf, out_cap, err_path) {
     return total;
 }
 
-# 1 when `pid` lives in a DIFFERENT user namespace than we do — i.e. the
-# container is rootless. Compared by the `/proc/<pid>/ns/user` symlink target,
-# which is the kernel's own namespace identity ("user:[4026532656]"), so this is
-# an exact test rather than an inference from configuration.
-#
-# 0 when either link is unreadable: the privileged flag set is the oracle's
-# behaviour, so an unknown answer falls back to parity rather than to the
-# divergence.
 # 1 when `s` is a non-null, non-empty cstr.
 #[must_use]
 fn _rt_nonempty(s) {
@@ -1955,19 +2123,46 @@ fn _rt_workdir_is_safe(workdir) {
     return 1;
 }
 
+# 1 when `pid` lives in a DIFFERENT user namespace than we do — i.e. the
+# container is rootless. Compared by the `/proc/<pid>/ns/user` symlink target,
+# which is the kernel's own namespace identity ("user:[4026532656]"), so this is
+# an exact test rather than an inference from configuration.
+#
+# 0 when either link is unreadable: then the oracle's flags are asked for, and
+# nsenter says why it cannot.
 #[must_use]
-fn _rt_userns_differs(pid) {
+fn _rt_userns_differs(pid) { return _rt_ns_differs(pid, "user"); }
+
+# The same for any namespace, by its name under /proc/<pid>/ns.
+#[must_use]
+fn _rt_ns_differs(pid, kind) {
+    if (_rt_ns_is_ours(pid, kind) == 0) { return 1; }
+    return 0;
+}
+
+# Whether `pid` is in the namespace `kind` that this process is in: 1, or 0 when it is in another, or
+# -1 when one of the two links cannot be read.
+#[must_use]
+fn _rt_ns_is_ours(pid, kind) {
     var mine = alloc(256);
     var theirs = alloc(256);
-    var n1 = sys_readlink("/proc/self/ns/user", mine, 255);
-    if (n1 <= 0) { return 0; }
+    var n1 = sys_readlink(_rt_cat2("/proc/self/ns/", kind), mine, 255);
+    if (n1 <= 0) { return 0 - 1; }
     store8(mine + n1, 0);
-    var p = _rt_cat2(_rt_cat2("/proc/", _rt_int_to_cstr(pid)), "/ns/user");
+    var p = _rt_cat3(_rt_cat2("/proc/", _rt_int_to_cstr(pid)), "/ns/", kind);
     var n2 = sys_readlink(p, theirs, 255);
-    if (n2 <= 0) { return 0; }
+    if (n2 <= 0) { return 0 - 1; }
     store8(theirs + n2, 0);
-    if (streq(mine, theirs) == 1) { return 0; }
-    return 1;
+    return streq(mine, theirs);
+}
+
+# Have nsenter join the namespace `kind` of `pid`, unless it is the one we are in: joining that again
+# is refused to a process with no capability over it, which is an ordinary user and root in a user
+# namespace alike. One that cannot be read is asked for, so that nsenter fails, rather than left out,
+# which would run the command outside it.
+fn _rt_join_ns(args, pid, kind, flag) {
+    if (_rt_ns_is_ours(pid, kind) != 1) { vec_push(args, flag); }
+    return 0;
 }
 
 # Cap on captured exec output, per stream. Beyond this the stream is truncated
@@ -1994,12 +2189,9 @@ fn exec_in_container(root, pid, command, env, workdir) {
     vec_push(args, _nsenter_bin());
     vec_push(args, "-t");
     vec_push(args, _rt_int_to_cstr(pid));
-    # The target's filesystem view. kavach's process backend `chroot`s rather
-    # than `pivot_root`s, so entering the mount namespace alone leaves our root
-    # at "/" and the container's own paths do not resolve — `/app/x` reports
-    # "No such file or directory" for a binary that is plainly in the image.
-    # `-r` roots us at /proc/<pid>/root, which is the chroot; `-w` follows the
-    # target's cwd. Neither is in the oracle's invocation.
+    # The target's filesystem view: `-r` roots us at /proc/<pid>/root, and `-w` follows the
+    # target's cwd. Neither is in the oracle's invocation. Through kavach 3.14.5 the process backend
+    # `chroot`ed, and without `-r` a path in the image did not resolve.
     vec_push(args, "-r");
     # The working directory MUST be nsenter's, not the child's. `_exec_capture2`
     # chdirs before exec, but nsenter chdirs again afterwards and wins — so a
@@ -2042,24 +2234,22 @@ fn exec_in_container(root, pid, command, env, workdir) {
         # `--preserve-credentials` is required, not optional: without it nsenter
         # tries to setgroups() on entry, which an unprivileged user namespace
         # denies (/proc/<pid>/setgroups is "deny"), and the exec dies before it
-        # starts. With it we keep our own credentials and therefore gain no
-        # capabilities inside the namespace — which is why the network, UTS and
-        # IPC namespaces are NOT entered here. Joining them needs CAP_SYS_ADMIN
-        # in the owning user namespace, which is exactly what preserving
-        # credentials gives up. Mount + user + root is the reachable set, and it
-        # is the set that matters for exec: the container's filesystem and its
-        # processes.
+        # starts.
+        #
+        # Entering the user namespace first gives the capabilities over every namespace it owns, so
+        # the rest can be entered too.
         vec_push(args, "-U");
         vec_push(args, "--preserve-credentials");
-        vec_push(args, "-m");
-    } else {
-        # PRIVILEGED — the oracle's full set (rust-old/src/runtime.rs:507-511).
-        vec_push(args, "-p");                 # PID namespace
-        vec_push(args, "-m");                 # mount
-        vec_push(args, "-n");                 # network
-        vec_push(args, "-u");                 # UTS
-        vec_push(args, "-i");                 # IPC
     }
+    # Every other namespace the container has of its own. Through 3.2.0 a rootless command here had
+    # the host's network, and one outside the PID namespace would outlive the container.
+    # DIVERGENCE: the oracle asks for all five always (rust-old/src/runtime.rs:507-511), and the
+    # process backend leaves a container the host's PID, UTS and IPC namespaces.
+    _rt_join_ns(args, pid, "pid", "-p");
+    _rt_join_ns(args, pid, "mnt", "-m");
+    _rt_join_ns(args, pid, "net", "-n");
+    _rt_join_ns(args, pid, "uts", "-u");
+    _rt_join_ns(args, pid, "ipc", "-i");
     vec_push(args, "--");
     var ci = 0;
     while (ci < vec_len(command)) {
@@ -2109,10 +2299,8 @@ fn exec_in_container(root, pid, command, env, workdir) {
 #   restore_container(dump_dir, rootfs) -> pid              criu restore
 #   restore_lazy(dump_dir, rootfs, page_server_addr) -> pid criu lazy restore
 #
-# The port is straightforward — the oracle shells out to the `criu` binary and
-# `criu_available()` is already ported here. What blocks it is one layer down:
-# every stiva container runs in the HOST pid namespace, because `NS_PID` is set
-# by no caller and `build_sandbox` never forwards the spec's namespace list (so
-# `RUNTIME_NS_PID` above is decorative). `criu restore` would have to re-claim
-# the exact host PIDs via /proc/sys/kernel/ns_last_pid — racy by construction.
-# kavach must honour the namespace list first. See the roadmap.
+# The port is straightforward: the oracle shells out to the `criu` binary and
+# `criu_available()` is already ported here. A restore re-claims the pids the
+# processes had, so the container needs a PID namespace of its own. It has one on
+# the OCI backend and none on the process backend (`RUNTIME_NS_PID` above is read
+# by nothing). See the roadmap.

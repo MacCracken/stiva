@@ -225,6 +225,48 @@ fn _rl_parse_hex(buf, start, end) {
     return acc;
 }
 
+# Find the line of `path`, a /proc/<pid>/status, that starts with `key`, and put the rest of it in
+# `out`, NUL-terminated. Returns its length, or -1: no such line, one longer than `cap - 1`, or no
+# such file.
+#
+# Read in pieces and not to a size: the Groups line before most fields holds every supplementary
+# group of the process, up to 65,536 of them, and at 700 it ends past 4 KB.
+fn _proc_status_field(path, key, out, cap) {
+    var fd = file_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { return 0 - 1; }
+    var klen = strlen(key);
+    var buf[4096];
+    var len = 0;
+    var at = 0;             # how much of `key` this line has matched, or -1 once it is another's
+    var found = 0;
+    while (found == 0) {
+        var n = sys_read(fd, &buf, 4096);
+        if (n <= 0) { break; }
+        var i = 0;
+        while (i < n) {
+            var c = load8(&buf + i);
+            i = i + 1;
+            if (c == 10) {
+                if (at == klen) { found = 1; break; }
+                at = 0;
+                continue;
+            }
+            if (at < 0) { continue; }
+            if (at < klen) {
+                if (c == load8(key + at)) { at = at + 1; } else { at = 0 - 1; }
+                continue;
+            }
+            if (len >= cap - 1) { file_close(fd); return 0 - 1; }
+            store8(out + len, c);
+            len = len + 1;
+        }
+    }
+    file_close(fd);
+    if (at != klen) { return 0 - 1; }
+    store8(out + len, 0);
+    return len;
+}
+
 # Check if we're running unprivileged (not root and no CAP_NET_ADMIN).
 # Returns 1 (unprivileged) or 0 (privileged) — mirrors the Rust bool.
 #
@@ -237,43 +279,19 @@ fn is_unprivileged() {
     var uid = sys_getuid();
     if (uid == 0) { return 0; }
 
-    var buf = alloc(8192);
-    var n = file_read_all("/proc/self/status", buf, 8191);
-    if (n <= 0) { return 1; }
-    store8(buf + n, 0);
+    return _rl_status_is_unprivileged("/proc/self/status");
+}
 
-    # Scan line by line for the "CapEff:\t" prefix.
-    var pos = 0;
-    while (pos < n) {
-        # Find end of this line.
-        var eol = pos;
-        while (eol < n && load8(buf + eol) != 10) { eol = eol + 1; }
-
-        # Match prefix "CapEff:\t" (8 bytes: C a p E f f : \t).
-        var is_capeff = 0;
-        if (eol - pos >= 8) {
-            if (memeq(buf + pos, "CapEff:\t", 8) == 1) { is_capeff = 1; }
-        }
-        if (is_capeff == 1) {
-            # hex spans [pos+8, eol); trim trailing whitespace (Rust .trim()).
-            var hs = pos + 8;
-            var he = eol;
-            while (he > hs) {
-                var tc = load8(buf + he - 1);
-                if (tc == 32 || tc == 9 || tc == 13) { he = he - 1; }
-                else { break; }
-            }
-            var caps = _rl_parse_hex(buf, hs, he);
-            if (caps < 0) { return 1; }
-            # bit 12 = CAP_NET_ADMIN. Clear ⇒ unprivileged (1).
-            if ((caps & 4096) == 0) { return 1; }
-            return 0;
-        }
-
-        pos = eol + 1;
-    }
-    # CapEff not found — assume unprivileged.
-    return 1;
+# The same of any process, by its status file.
+#[must_use]
+fn _rl_status_is_unprivileged(path) {
+    var buf[64];
+    var n = _proc_status_field(path, "CapEff:\t", &buf, 64);
+    var caps = _rl_parse_hex(&buf, 0, n);
+    if (caps < 0) { return 1; }                 # not found, or not a number
+    # bit 12 = CAP_NET_ADMIN. Clear ⇒ unprivileged (1).
+    if ((caps & 4096) == 0) { return 1; }
+    return 0;
 }
 
 # ── which / available_backends / select_backend ───────────────

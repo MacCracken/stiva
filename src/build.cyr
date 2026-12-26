@@ -393,12 +393,10 @@ fn store_layer(store, data, len) {
 # reports it via stiva_err_print(STIVA_ERR_INVALID_STATE, "invalid build
 # spec: missing [image] section"). A successful parse returns the BuildSpec*.
 #
-# Multi-stage `[[stages]]` are NOT reconstructed here: bayan's section model is
-# flat (it cannot re-nest a stage's own `[[steps]]` under its stage table the
-# way serde does), and nothing yet builds a stage (roadmap v3.3.2). `stages` therefore parses to an
-# empty vec — matching the oracle's
-# `#[serde(default)]` when no stages are present, which is every case the
-# parse tests exercise.
+# `[[stages]]` are ignored: nothing yet builds a stage (roadmap v3.3.2), and `bayan_toml_parse`, which
+# this reads through, is flat and cannot nest a `[[stages.steps]]` under its stage. `bayan_toml_v_parse`
+# can. `stages` is an empty vec, the oracle's `#[serde(default)]` for a file without any, which is every
+# case the parse tests exercise.
 
 # Copy a bayan value Str to a fresh NUL-terminated cstr, or 0 when the Str is
 # absent (bayan_toml_get returns 0 for a missing key). Mirrors the Rust
@@ -595,9 +593,8 @@ fn parse_build_spec(toml_str) {
         config = build_config_new(entrypoint, expose, user, workdir);
     }
 
-    # ── stages: flat bayan model cannot re-nest per-stage steps; the
-    # stage builder is roadmap v3.3.2 → empty vec
-    # (serde default). `build_image` below refuses `from_stage` outright.
+    # `stages` is empty until something builds one (roadmap v3.3.2). `build_image` below refuses
+    # `from_stage` outright.
     sakshi_debug("build spec parsed", strlen("build spec parsed"));
     return build_spec_new(image, steps, config, vec_new());
 }
@@ -1125,8 +1122,6 @@ fn build_copy_layer(context_dir, source, destination, out_len, out_diff) {
 
     var gzcap = tarlen + tarlen / 50 + 8192;
     var gzbuf = alloc(gzcap);
-    # Streaming encoder, never the batch `gzip_compress` — the latter duplicates
-    # bytes at every 1 MiB block boundary (see `_stor_gzip_compress`).
     var gzlen = _stor_gzip_compress(tarbuf, tarlen, gzbuf, gzcap);
     if (gzlen < 0) {
         stiva_err_print(STIVA_ERR_STORAGE, "failed to gzip copy layer");
@@ -1281,6 +1276,13 @@ fn _bld_cache_hit(store, cache_key, out_size, out_diff) {
 # Returns the Image*, or 0 on failure with the detail already printed.
 fn build_image(spec, store, client, context_dir) {
     if (spec == 0 || store == 0) { return 0; }
+    var hold = _il_hold_blobs(store);
+    var image = _bld_build_image(spec, store, client, context_dir);
+    _img_unlock(hold);
+    return image;
+}
+
+fn _bld_build_image(spec, store, client, context_dir) {
     var sp: BuildSpec = spec;
     var idef: ImageDef = sp.image;
     sakshi_info("starting image build", strlen("starting image build"));

@@ -158,8 +158,6 @@ fn _stiva_audit_result(code) {
 }
 
 # Resolve an image ref (full "registry/repo:tag" OR id) in a loaded index.
-# Image fields are read via the raw-offset accessors — Image is in the cycc
-# struct-id 20/21 class (a struct-field read segfaults in some units).
 #[must_use]
 fn _stiva_find_image(images, ref) {
     return image_resolve(images, ref);
@@ -197,19 +195,22 @@ fn stiva_inspect(s, id) {
     return container_manager_get(ss.containers, id);
 }
 
-# Stop a container + audit (rust-old: stop, lib.rs:221).
+# Stop a container + audit (rust-old: stop, lib.rs:221). An audit entry holds the container's id, which
+# is asked for first: `id` may be a name, and after `rm` there is no record to ask.
 fn stiva_stop(s, id) {
     var ss: Stiva = s;
+    var real = _cm_real_id(ss.containers, id);
     var r = container_manager_stop(ss.containers, id);
-    _stiva_emit_audit(s, audit_entry_container(AUDIT_OP_STOP, id, _stiva_audit_result(r), 0));
+    _stiva_emit_audit(s, audit_entry_container(AUDIT_OP_STOP, real, _stiva_audit_result(r), 0));
     return r;
 }
 
 # Remove a container + audit (rust-old: rm, lib.rs:236).
 fn stiva_rm(s, id) {
     var ss: Stiva = s;
+    var real = _cm_real_id(ss.containers, id);
     var r = container_manager_remove(ss.containers, id);
-    _stiva_emit_audit(s, audit_entry_container(AUDIT_OP_REMOVE, id, _stiva_audit_result(r), 0));
+    _stiva_emit_audit(s, audit_entry_container(AUDIT_OP_REMOVE, real, _stiva_audit_result(r), 0));
     return r;
 }
 
@@ -217,8 +218,9 @@ fn stiva_rm(s, id) {
 # signal, lib.rs:255 → AuditOperation::Kill).
 fn stiva_signal(s, id, signal) {
     var ss: Stiva = s;
+    var real = _cm_real_id(ss.containers, id);
     var r = container_manager_signal(ss.containers, id, signal);
-    var e = audit_entry_container(AUDIT_OP_KILL, id, _stiva_audit_result(r), 0);
+    var e = audit_entry_container(AUDIT_OP_KILL, real, _stiva_audit_result(r), 0);
     var md = json_v_obj_new();
     json_v_obj_set(md, str_from("signal"), json_v_int_new(signal));
     audit_entry_with_metadata(e, str_cstr(json_v_build(md)));
@@ -244,10 +246,11 @@ fn stiva_diff(s, id) {
 # exec happened" is not an audit trail.
 fn stiva_exec(s, id, command, env, workdir) {
     var ss: Stiva = s;
+    var real = _cm_real_id(ss.containers, id);
     var res = container_manager_exec(ss.containers, id, command, env, workdir);
     var result = AUDIT_RESULT_FAILED;
     if (res != 0) { result = AUDIT_RESULT_SUCCESS; }
-    var e = audit_entry_container(AUDIT_OP_EXEC, id, result, 0);
+    var e = audit_entry_container(AUDIT_OP_EXEC, real, result, 0);
     var md = json_v_obj_new();
     var arr = json_v_arr_new();
     if (command != 0) {

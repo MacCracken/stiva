@@ -147,10 +147,7 @@ struct Container {
     created_at;  # DateTime<Utc> → epoch millis
     started_at;  # Option<DateTime<Utc>> → epoch millis | -1
     config;      # ContainerConfig*
-    exit_status; # Option<i32> → exit code | -1. NB: named exit_status, NOT
-    # exit_code, to avoid a cycc field-name/offset collision with
-    # ContainerExecResult.exit_code (@0) that mis-resolves reads in a
-    # large compilation unit. JSON key stays "exit_code" (Rust parity).
+    exit_status; # Option<i32> → exit code | -1. The JSON key is "exit_code" (Rust parity).
     start_ticks; # /proc/<pid>/stat field 22 (starttime) captured at spawn, or 0.
     # Guards against pid REUSE: after `run -d` the container outlives
     # this process and is reparented to init, so a later `stiva stop`
@@ -184,7 +181,7 @@ fn container_new(id, name, image_id, image_ref, state, pid, created_at, started_
 # fixup applied by rust-old `load_persisted_state`. Mutates `c` in place and
 # returns 1 if it changed the record, else 0.
 # /proc/<pid>/stat field 22 (starttime, in clock ticks since boot), or 0 when
-# the pid is gone or unreadable.
+# the process has exited or the file cannot be read.
 #
 # Field 2 is the executable name in parentheses and MAY CONTAIN SPACES and
 # parens, so the fields are counted from the LAST ')' rather than by splitting
@@ -197,6 +194,12 @@ fn _cm_proc_start_ticks(pid) {
     var n = file_read_all(path, buf, 4095);
     if (n <= 0) { return 0; }
     store8(buf + n, 0);
+    return _cm_stat_start_ticks(buf, n);
+}
+
+# The same from the text of that file, `n` bytes that a NUL follows. Writes into `buf`.
+#[must_use]
+fn _cm_stat_start_ticks(buf, n) {
     # Find the last ')': everything after it is space-separated and fixed-position.
     var close = 0 - 1;
     var i = 0;
@@ -205,8 +208,10 @@ fn _cm_proc_start_ticks(pid) {
         i = i + 1;
     }
     if (close < 0) { return 0; }
-    # A zombie has exited, and no amount of polling will change that if its parent does not reap.
-    if (load8(buf + close + 2) == 90) { return 0; }
+    # A zombie has exited, and no amount of polling will change that if its parent does not reap. X is
+    # what it reads as while it is being reaped.
+    var st = load8(buf + close + 2);
+    if (st == 90 || st == 88) { return 0; }
     # After ')' comes " S" (field 3). starttime is field 22, so it is the 20th
     # whitespace-separated token following the ')'.
     var field = 2;
@@ -484,7 +489,7 @@ fn _container_cat2(a, b) {
 #
 # Divergences (documented): `secrets` (Vec<kavach::SecretRef>) and `scan_policy`
 # are runtime handles with no persisted meaning here — serialized as [] / null
-# and dropped on load (roadmap v3.2.2). `created_at`/`started_at`
+# and dropped on load (roadmap v3.2.3). `created_at`/`started_at`
 # are epoch-millis ints (the port's convention), not chrono RFC3339 strings.
 
 # cstr → JSON string value, or JSON null when 0 (Option<String>=None).
@@ -597,7 +602,7 @@ fn _container_config_to_jv(config) {
     json_v_obj_set(o, str_from("detach"), json_v_bool_new(c.detach));
     json_v_obj_set(o, str_from("stop_grace_ms"), json_v_int_new(c.stop_grace_ms));
     json_v_obj_set(o, str_from("rootless"), json_v_bool_new(c.rootless));
-    json_v_obj_set(o, str_from("secrets"), json_v_arr_new());     # roadmap v3.2.2
+    json_v_obj_set(o, str_from("secrets"), json_v_arr_new());     # roadmap v3.2.3
     json_v_obj_set(o, str_from("scan_policy"), _ct_scan_policy_to_jv(c.scan_policy));
     json_v_obj_set(o, str_from("timeout_ms"), json_v_int_new(c.timeout_ms));
     json_v_obj_set(o, str_from("backend"), _ct_str_or_null(c.backend));
@@ -707,7 +712,7 @@ fn _container_config_from_jv(v) {
     c.detach = _ct_jv_bool(v, "detach");
     c.stop_grace_ms = _ct_jv_int_or(v, "stop_grace_ms", default_stop_grace_ms());
     c.rootless = _ct_jv_bool(v, "rootless");
-    c.secrets = 0;                                       # roadmap v3.2.2
+    c.secrets = 0;                                       # roadmap v3.2.3
     c.scan_policy = _ct_scan_policy_from_jv(bayan_json_v_obj_get_by_cstr(v, "scan_policy"));
     c.timeout_ms = _ct_jv_int_or(v, "timeout_ms", 0);
     c.backend = _ct_jv_str(v, "backend");
@@ -1178,6 +1183,19 @@ fn container_manager_get(mgr, id) {
     return container_state_find(mm.containers, id);
 }
 
+# The id of the container that `id` names, by id or by name, and `id` itself when no record has it.
+#
+# ⛔ `internals`, a container's directory, its events and its audit entries go by the id. A caller may
+# have typed a name, and `stop` once used it as it came: it found no helper to end under it, and its
+# event named a container that no other event did.
+#[must_use]
+fn _cm_real_id(mgr, id) {
+    var c = container_manager_get(mgr, id);
+    if (c == 0) { return id; }
+    var cc: Container = c;
+    return cc.id;
+}
+
 # The map-lookup + ContainerNotFound wrapper around the pure container_require_pid
 # decision (rust-old: require_pid). Returns the pid when the container exists and
 # is in one of the `allowed` states, else -1 (the detail is printed here).
@@ -1197,10 +1215,10 @@ fn container_manager_require_pid(mgr, id, allowed, n) {
 # non-zero JSON cstr pointers (the chan_try_recv 0-sentinel is ambiguous).
 
 # Event timestamp: epoch MILLIS, via clock_epoch_ns (wall clock), NOT
-# clock_now_ms — which lib/chrono.cyr:45 documents as monotonic (ns since boot)
-# and which would make `stiva events --since $(date +%s)` compare a wall-clock
-# bound against an uptime. Millis rather than seconds so events inside the same
-# second still order (the oracle printed %H:%M:%S%.3f, container.rs:531).
+# clock_now_ms — which is monotonic (since boot) and would make
+# `stiva events --since $(date +%s)` compare a wall-clock bound against an uptime. Millis rather than
+# seconds so events inside the same second still order (the oracle printed %H:%M:%S%.3f,
+# container.rs:531).
 #[must_use]
 fn _cm_event_ts_ms() {
     return clock_epoch_ns() / 1000000;
@@ -1234,7 +1252,7 @@ fn container_manager_publish_event(mgr, event_json) {
 
 # ── the on-disk lifecycle event log ({root}/events.jsonl) ─────────
 # The pubsub hub above is an in-process `pubsub_new()` owned by ONE
-# ContainerManager and never persisted (:896). Every stiva CLI invocation is a
+# ContainerManager and never persisted. Every stiva CLI invocation is a
 # separate process building its own manager, so a subscriber in one process can
 # never observe a publish from another: a `stiva events` built on the bus would
 # subscribe to its own empty publisher and poll forever printing nothing. The
@@ -1250,8 +1268,8 @@ fn container_manager_publish_event(mgr, event_json) {
 # written. A log that loses the record of a removal at the moment of the removal
 # is not an event log.
 #
-# Writes go through file_append_locked: O_APPEND under an flock, so concurrent
-# stiva processes interleave whole lines instead of shredding each other.
+# Writes go through O_APPEND under an flock, so concurrent stiva processes interleave whole lines
+# instead of shredding each other. The rotation happens under that same lock.
 
 # Default rotation policy: 8 MiB per file, 3 rotated generations kept (so at
 # most ~32 MiB total). At the ~120 bytes an event costs, 8 MiB is roughly 70k
@@ -1264,16 +1282,6 @@ var _CM_EVENTS_MAX_FILES = 3;
 #[must_use]
 fn container_events_path(root) {
     return _container_cat2(root, "/events.jsonl");
-}
-
-# Size of `path` in bytes; 0 when it does not exist or cannot be stat'd (both
-# mean "nothing to rotate" here). sys_stat rather than open+SEEK_END+close: one
-# syscall instead of three, on a path that runs at every lifecycle transition.
-#[must_use]
-fn _cm_file_size(path) {
-    var st = alloc(STAT_BUFSZ);
-    if (sys_stat(path, st) < 0) { return 0; }
-    return load64(st + STAT_SIZE);
 }
 
 # Whether lifecycle events are persisted at all. STIVA_EVENTS=off → no; unset
@@ -1308,10 +1316,44 @@ fn _cm_events_int_env(name, dflt) {
     return dflt;
 }
 
+# 1 when the file open at `fd` is still the one at `path`, and not a generation already rotated away.
+#[must_use]
+fn _cm_events_is_live(fd, path) {
+    var st = alloc(STAT_BUFSZ);
+    if (sys_fstat(fd, st) != 0) { return 0; }
+    var ino = _stor_st_ino(st);
+    if (sys_stat(path, st) != 0) { return 0; }
+    if (_stor_st_ino(st) == ino) { return 1; }
+    return 0;
+}
+
+# Open the live event log for appending and take its flock. The lock belongs to the open file, and
+# another process may have rotated that file away between the open and the lock, so the file at
+# `path` must still be the one that was locked. Returns the fd, whose close releases the lock, or a
+# negative number.
+#
+# A mount can refuse the lock: NFS without a lock service answers ENOLCK. The event is written all
+# the same, as the state and the schedule are, and only two rotations at once can then lose a file.
+fn _cm_events_open_locked(path) {
+    var tries = 0;
+    while (tries < 1000) {
+        var fd = file_open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 420);
+        if (fd < 0) { return fd; }
+        file_lock(fd);
+        if (_cm_events_is_live(fd, path) == 1) { return fd; }
+        file_close(fd);
+        tries = tries + 1;
+    }
+    return 0 - 1;
+}
+
 # Append one event to {root}/events.jsonl under an explicit rotation policy —
-# the same container_should_rotate / rotate_logs pair the container logs use,
-# so ".jsonl → .jsonl.1 → … → .jsonl.N, oldest dropped". Returns 1 when the line
-# was written, else 0.
+# container_should_rotate / rotate_logs, so ".jsonl → .jsonl.1 → … → .jsonl.N, oldest dropped".
+# Returns 1 when the line was written, else 0.
+#
+# The size check, the rotation and the append all happen under the live file's lock. Two processes
+# that crossed the threshold together used to rotate twice, which shifted the retained generations
+# along by one too many and dropped the oldest.
 #
 # Best-effort by contract: every failure path returns 0 without printing to
 # stdout, because the caller is a lifecycle transition (`create`, `stop`, `rm`)
@@ -1331,33 +1373,36 @@ fn container_events_append_with(root, event_json, max_bytes, max_files) {
     store8(line + jlen + 1, 0);
 
     var path = container_events_path(root);
-    # KNOWN RACE, recorded rather than papered over with a mitigation that does
-    # not mitigate.
-    #
-    # `_cm_file_size` and `rotate_logs` run OUTSIDE `file_append_locked`'s flock,
-    # so two stiva processes crossing the threshold together can both decide to
-    # rotate, and the second's renames shift the first's already-rotated
-    # generations along — discarding whole retained files.
-    #
-    # Closing it needs `file_append_locked` to expose its lock so the rotate can
-    # happen inside it; taking a SECOND lock here would invert the acquisition
-    # order against the container-log path that shares `rotate_logs`. Re-reading
-    # the size just before rotating was considered and rejected: both reads are
-    # still outside the lock, so it narrows nothing and reads like a fix.
-    #
-    # The blast radius is bounded and worth stating: a lost RETAINED generation
-    # under concurrent writers at the exact rollover. The live append is flocked,
-    # so no event is ever lost or interleaved.
-    if (container_should_rotate(max_bytes, max_files, _cm_file_size(path), jlen + 1) == 1) {
-        rotate_logs(path, max_files);
+    var fd = _cm_events_open_locked(path);
+    if (fd < 0) {
+        # The only routine reason for that to fail is {root} not existing yet — the
+        # store creates it on the normal path, but a manager can be opened against a
+        # bare path. Create it once and retry rather than mkdir'ing on every event.
+        sys_mkdir(root, 493);
+        fd = _cm_events_open_locked(path);
     }
-    if (file_append_locked(path, line, jlen + 1) >= 0) { return 1; }
-
-    # The only routine reason for that to fail is {root} not existing yet — the
-    # store creates it on the normal path, but a manager can be opened against a
-    # bare path. Create it once and retry rather than mkdir'ing on every event.
-    sys_mkdir(root, 493);
-    if (file_append_locked(path, line, jlen + 1) >= 0) { return 1; }
+    # Again after a rotation, because other processes can fill the new file before this one has it.
+    while (fd >= 0) {
+        # An empty file has nothing to rotate, whatever the size of the event.
+        var size = xlseek(fd, 0, 2);
+        if (size <= 0) { break; }
+        if (container_should_rotate(max_bytes, max_files, size, jlen + 1) == 0) { break; }
+        rotate_logs(path, max_files);
+        # A refused rename leaves the file in place. The event goes into it, over the limit.
+        if (_cm_events_is_live(fd, path) == 1) { break; }
+        file_close(fd);
+        fd = _cm_events_open_locked(path);
+    }
+    if (fd >= 0) {
+        var done = 0;
+        while (done < jlen + 1) {
+            var w = sys_write(fd, line + done, jlen + 1 - done);
+            if (w <= 0) { break; }
+            done = done + w;
+        }
+        file_close(fd);
+        if (done == jlen + 1) { return 1; }
+    }
     sakshi_warn("events: failed to append to the lifecycle event log",
       strlen("events: failed to append to the lifecycle event log"));
     return 0;
@@ -1464,14 +1509,16 @@ fn container_event_in_range(ts, since_ms, until_ms) {
 }
 
 # Reap a detached container that has already exited, updating the record.
-# Returns 1 when it was reaped by this call, 0 when it is still running, and -1
-# when there is nothing to reap (not detached, or already reaped).
+# Returns 1 when its end was recorded by this call, 0 when it is still running, and
+# -1 when there is nothing to reap (not detached, or its end is on record already, by
+# `start` for one that ended at once, or by `stop`).
 #
 # A detached child is this process's child, so nothing else can reap it — leave
 # it and it stays a zombie and its cgroup is never released.
 fn container_manager_reap(mgr, id) {
     var mm: ContainerManager = mgr;
-    var ci = map_get(mm.internals, id);
+    var real = _cm_real_id(mgr, id);
+    var ci = map_get(mm.internals, real);
     if (ci == 0) { return 0 - 1; }
     var cint: ContainerInternals = ci;
     if (cint.spawned == 0) { return 0 - 1; }
@@ -1480,11 +1527,13 @@ fn container_manager_reap(mgr, id) {
     var c = container_state_find(mm.containers, id);
     if (c != 0) {
         var cc: Container = c;
+        if (cc.state == CONTAINER_STATE_STOPPED) { return 0 - 1; }
         cc.exit_status = spawned_exit_code(cint.spawned);
         cc.state = CONTAINER_STATE_STOPPED;
         cc.pid = 0 - 1;
     }
-    container_manager_publish_event(mgr, _cm_event_json("died", id, "detach", "true"));
+    _cm_disconnect_network(mgr, real);
+    container_manager_publish_event(mgr, _cm_event_json("died", real, "detach", "true"));
     _cm_persist(mgr);
     return 1;
 }
@@ -1581,10 +1630,6 @@ fn _cm_flatten_marker(croot) {
 # oracle), generates the runtime spec, records the runtime-only internals,
 # appends the CREATED record, and persists. Returns the Container*, or 0 on
 # failure (detail already printed).
-#
-# `image` is in the cycc struct-id 20/21 class, so its fields are read through
-# the raw-offset accessors (_img_layers/_img_id/_image_reference), never
-# `img.field` — a struct-field read miscompiles (segfaults) in some units.
 fn container_manager_create(mgr, image, config) {
     var mm: ContainerManager = mgr;
     var cfg: ContainerConfig = config;
@@ -1630,7 +1675,8 @@ fn container_manager_create(mgr, image, config) {
     var overlay = setup_overlay(layer_dirs, croot);
     var rootfs = 0;
     if (overlay != 0) {
-        rootfs = load64(overlay + 0);   # OverlayPaths.merged
+        var ov: OverlayPaths = overlay;
+        rootfs = ov.merged;
     } else {
         # No overlay — no CAP_SYS_ADMIN or no overlayfs, i.e. every unprivileged
         # run. DIVERGENCE FROM THE ORACLE, deliberately: rust-old stops at the
@@ -1787,11 +1833,12 @@ fn _cm_find_program(rootfs, path_value, name) {
 
 # `command` with a bare program name replaced by where PATH finds it in the rootfs.
 #
-# PATH alone does not do this. runc searches it, but kavach's process backend, which
-# every `run -d` takes, calls execve on what it is given, so `run -d img sleep 1`
-# exited 127 with PATH set. Resolving here gives every backend one answer. A program
-# not found is left as typed, so the failure is the runtime's own. One element is a
-# command line (`_rt_is_command_line`), so only its first word is the program.
+# PATH alone does not do this. runc searches it, but kavach's process backend, which is
+# the default where there is neither runc nor crun, calls execve on what it is given:
+# without this `sleep 1` exits 127 there with PATH set. Resolving here gives every
+# backend one answer. A program not found is left as typed, so the failure is the
+# runtime's own. One element is a command line (`_rt_is_command_line`), so only its
+# first word is the program.
 #[must_use]
 fn _cm_resolve_command(command, env, rootfs) {
     if (command == 0) { return 0; }
@@ -1866,7 +1913,7 @@ fn _cm_image_refusal(config, icfg) {
 # from a config this had written the command into would run the Entrypoint twice.
 #
 # ⛔ `user` is recorded here and not applied: nothing reads RuntimeSpec.user yet
-# (roadmap v3.2.2), so an image asking for a user runs as root, and says so.
+# (roadmap v3.2.3), so an image asking for a user runs as root, and says so.
 fn _cm_effective_config(config, icfg, rootfs) {
     var p = alloc(200);
     memcpy(p, config, 200);
@@ -1915,10 +1962,6 @@ fn _cm_write_log(mgr, id, exec_result) {
 # exec_container, records the exit code + STOPPED, writes the log, and
 # persists. A detached config spawns instead. Returns STIVA_ERR_OK, or a
 # STIVA_ERR_* sentinel (detail printed).
-#
-# The ContainerExecResult is in the cycc 20/21 class, so its fields are read by
-# RAW OFFSET (exit_code@0 stdout@8 stderr@16), not a typed view — the manager
-# lands in three unit shapes and a struct-field read segfaults in some.
 fn container_manager_start(mgr, id) {
     var mm: ContainerManager = mgr;
     var c = container_state_find(mm.containers, id);
@@ -1927,10 +1970,10 @@ fn container_manager_start(mgr, id) {
         return STIVA_ERR_CONTAINER_NOT_FOUND;
     }
     var cc: Container = c;
-    var ci = map_get(mm.internals, id);
+    var ci = map_get(mm.internals, cc.id);
     if (ci == 0) {
         # No runtime spec (a fresh process): one-shot start can only run a
-        # container created in this same process. `start` from a new process is roadmap v3.2.1.
+        # container created in this same process. `start` from a new process is roadmap v3.2.2.
         stiva_err_print(STIVA_ERR_RUNTIME, "start: no runtime spec (created in another process?)");
         return STIVA_ERR_RUNTIME;
     }
@@ -1951,12 +1994,22 @@ fn container_manager_start(mgr, id) {
             cc.state = CONTAINER_STATE_STOPPED;
             cc.pid = 0 - 1;
             container_manager_publish_event(mgr,
-              _cm_event_json("start_failed", id, "error", "spawn failed"));
+              _cm_event_json("start_failed", cc.id, "error", "spawn failed"));
             _cm_persist(mgr);
             return STIVA_ERR_SANDBOX;
         }
         cint.spawned = handle;
-        cc.pid = spawned_pid(handle);
+        cc.pid = _rt_spawned_payload(handle);
+        if (cc.pid == 0) {
+            stiva_err_print(STIVA_ERR_SANDBOX, "the container did not start in time");
+            cc.exit_status = spawned_terminate(handle, 0);
+            cc.state = CONTAINER_STATE_STOPPED;
+            cc.pid = 0 - 1;
+            container_manager_publish_event(mgr,
+              _cm_event_json("start_failed", cc.id, "error", "did not start in time"));
+            _cm_persist(mgr);
+            return STIVA_ERR_SANDBOX;
+        }
         # Capture the child's starttime NOW, while we know the pid is ours. A
         # later process has only (pid, start_ticks) to decide whether the
         # container is still alive.
@@ -1970,8 +2023,10 @@ fn container_manager_start(mgr, id) {
         # forwarding is still a container, and refusing to start one because a
         # helper is missing would be a worse default than the warning this
         # replaces.
-        _cm_start_rootless_net(mgr, cc, _cm_container_dir(mm.root, id));
-        container_manager_publish_event(mgr, _cm_event_json("started", id, "detach", "true"));
+        _cm_start_rootless_net(mgr, cc, _cm_container_dir(mm.root, cc.id));
+        container_manager_publish_event(mgr, _cm_event_json("started", cc.id, "detach", "true"));
+        # One that has ended already has an exit code, and this is the only process that can know it.
+        container_manager_reap(mgr, cc.id);
         _cm_persist(mgr);
         return STIVA_ERR_OK;
     }
@@ -1980,17 +2035,18 @@ fn container_manager_start(mgr, id) {
     if (res == 0) {
         cc.state = CONTAINER_STATE_STOPPED;
         cc.pid = 0 - 1;
-        container_manager_publish_event(mgr, _cm_event_json("start_failed", id, "error", "exec failed"));
+        container_manager_publish_event(mgr, _cm_event_json("start_failed", cc.id, "error", "exec failed"));
         _cm_persist(mgr);
         return STIVA_ERR_SANDBOX;
     }
 
-    cc.exit_status = load64(res);        # ContainerExecResult.exit_code @0
+    var er: ContainerExecResult = res;
+    cc.exit_status = er.exit_code;
     cc.state = CONTAINER_STATE_STOPPED;
     cc.pid = 0 - 1;
     cint.exec_result = res;
-    _cm_write_log(mgr, id, res);
-    container_manager_publish_event(mgr, _cm_event_json("started", id, "detach", "false"));
+    _cm_write_log(mgr, cc.id, res);
+    container_manager_publish_event(mgr, _cm_event_json("started", cc.id, "detach", "false"));
     _cm_persist(mgr);
     return STIVA_ERR_OK;
 }
@@ -2024,15 +2080,14 @@ fn _cm_log_path(mgr, real_id) {
 }
 
 # ── network (best-effort; rust-old connect/disconnect_network) ────
-# Only a daemon-start path would connect, and stiva has none: the one-shot path
-# never builds a NetworkManager, so disconnect is a no-op. Ported for parity and
-# for the rootless-networking work (roadmap v3.0.17 item 2), which is what makes
-# this reachable.
+# Called when stiva ends a container or reaps it, and before its record goes. `id` is the record's own.
+#
+# One that ends by itself, or by `kill`, after the process that started it has gone is reaped by
+# nobody here, so it keeps its helper until `stop`, `rm` or `prune`. That is slirp4netns: pasta ends
+# with it.
 fn _cm_disconnect_network(mgr, id) {
     var mm: ContainerManager = mgr;
-    # Tear down the rootless helper first — it is per-container and this is the
-    # one place that knows the container is going away. Keyed on the id so it
-    # works cross-process, where `internals` is empty.
+    # Through a file and not `internals`, which is empty in every process but the one that started it.
     _cm_stop_rootless_net(mm.root, id);
     if (mm.network_manager == 0) { return 0; }
     # A real NetworkManager would detach the container here. Nothing constructs one yet
@@ -2067,16 +2122,23 @@ fn _cm_start_rootless_net(mgr, cc_in, croot) {
           strlen("rootless network unavailable; the container has no external connectivity"));
         return 0;
     }
-    _cm_rootless_record(_container_cat2(croot, "/rootless-net.pid"), rootless_handle_pid(h));
+    _cm_rootless_record(_container_cat2(croot, "/rootless-net.pid"), h, cc.pid);
     return 0;
 }
 
-# Record a helper as `<pid> <start ticks>`. A pid alone cannot be signalled safely later.
-fn _cm_rootless_record(path, pid) {
+# Record helper `h` of the container whose process is `target`, as `<pid> <start ticks>`: a pid alone
+# cannot be signalled safely later. `target` follows for a helper with an API socket, which is named
+# for it, because slirp4netns leaves its socket behind.
+fn _cm_rootless_record(path, h, target) {
+    var pid = rootless_handle_pid(h);
     var sb = str_builder_new();
     str_builder_add_int(sb, pid);
     str_builder_add_cstr(sb, " ");
     str_builder_add_int(sb, _cm_proc_start_ticks(pid));
+    if (rootless_handle_socket(h) != 0) {
+        str_builder_add_cstr(sb, " ");
+        str_builder_add_int(sb, target);
+    }
     var pstr = str_builder_build(sb);
     file_write_all(path, str_data(pstr), str_len(pstr));
     return 0;
@@ -2086,7 +2148,8 @@ fn _cm_rootless_record(path, pid) {
 #
 # ⛔ The record can be older than the pid it names. pasta forks into the background and exits by
 # itself with the container, so its recorded pid is usually long gone and may belong to something
-# else by now: a record without matching start ticks is never signalled.
+# else by now: a record without matching start ticks is never signalled. Its socket is left alone too,
+# since a container with a recycled pid may have one of that name.
 fn _cm_stop_rootless_net(root, id) {
     var pf = _cm_rootless_pidfile(root, id);
     if (file_exists(pf) == 0) { return 0; }
@@ -2098,8 +2161,11 @@ fn _cm_stop_rootless_net(root, id) {
     var sp = strchr(buf, 32);
     if (sp < 0) { return 0; }                   # written before the ticks were
     var pid = str_to_int(str_new(buf, sp));
-    var ticks = str_to_int(str_from(buf + sp + 1));
-    if (container_pid_is_ours(pid, ticks) == 1) { sys_kill(pid, 15); }
+    var rest = buf + sp + 1;
+    if (container_pid_is_ours(pid, atoi(rest)) == 0) { return 0; }
+    sys_kill(pid, 15);
+    var sp2 = strchr(rest, 32);
+    if (sp2 >= 0) { sys_unlink(_rl_sock_path(atoi(rest + sp2 + 1))); }
     return 0;
 }
 
@@ -2128,7 +2194,7 @@ fn container_manager_stop(mgr, id) {
     if (grace <= 0) { grace = default_stop_grace_ms(); }
 
     var handled = 0;
-    var ci = map_get(mm.internals, id);
+    var ci = map_get(mm.internals, cc.id);
     if (ci != 0) {
         var cint: ContainerInternals = ci;
         if (cint.spawned != 0) {
@@ -2150,8 +2216,8 @@ fn container_manager_stop(mgr, id) {
     }
     cc.state = CONTAINER_STATE_STOPPED;
     cc.pid = 0 - 1;
-    _cm_disconnect_network(mgr, id);
-    container_manager_publish_event(mgr, _cm_event_json_int("stopped", id, "exit_code", cc.exit_status));
+    _cm_disconnect_network(mgr, cc.id);
+    container_manager_publish_event(mgr, _cm_event_json_int("stopped", cc.id, "exit_code", cc.exit_status));
     _cm_persist(mgr);
     return STIVA_ERR_OK;
 }
@@ -2205,7 +2271,7 @@ fn container_manager_pause(mgr, id) {
     if (r != STIVA_ERR_OK) { return r; }
     var cc: Container = container_state_find(mm.containers, id);
     cc.state = CONTAINER_STATE_PAUSED;
-    container_manager_publish_event(mgr, _cm_event_json("paused", id, "state", "paused"));
+    container_manager_publish_event(mgr, _cm_event_json("paused", cc.id, "state", "paused"));
     _cm_persist(mgr);
     return STIVA_ERR_OK;
 }
@@ -2221,7 +2287,7 @@ fn container_manager_unpause(mgr, id) {
     if (r != STIVA_ERR_OK) { return r; }
     var cc: Container = container_state_find(mm.containers, id);
     cc.state = CONTAINER_STATE_RUNNING;
-    container_manager_publish_event(mgr, _cm_event_json("unpaused", id, "state", "running"));
+    container_manager_publish_event(mgr, _cm_event_json("unpaused", cc.id, "state", "running"));
     _cm_persist(mgr);
     return STIVA_ERR_OK;
 }
@@ -2236,6 +2302,16 @@ fn container_manager_stats(mgr, id) {
     var pid = container_manager_require_pid(mgr, id, allowed, 2);
     if (pid < 0) { return 0; }
     return container_stats(pid);
+}
+
+# Delete a container's directory, and first its overlay's mount, which outlives the process that made it.
+# Deleting through a mount emptied the overlay and left the directory behind, because it was busy.
+fn _cm_remove_container_dir(root, id) {
+    var croot = _cm_container_dir(root, id);
+    if (_stor_overlay_mounted(croot) == 1) {
+        sys_umount2(_container_cat2(croot, "/merged"), 2);   # MNT_DETACH
+    }
+    return _stor_remove_dir_all(croot);
 }
 
 # Remove a stopped container (rust-old: remove, container.rs:832). Refuses a
@@ -2265,8 +2341,9 @@ fn container_manager_remove(mgr, id) {
         var cint: ContainerInternals = ci;
         if (cint.overlay != 0) { teardown_overlay(cint.overlay); }
     }
-    # Remove the container directory tree.
-    _stor_remove_dir_all(_cm_container_dir(mm.root, cc.id));
+    # The directory holds the only record of its network helper, and only `stop` had ended that.
+    _cm_disconnect_network(mgr, cc.id);
+    _cm_remove_container_dir(mm.root, cc.id);
 
     # Drop the record (filter the vec by id, since removal is by id-or-name).
     var kept = vec_new();
@@ -2733,8 +2810,8 @@ fn _cm_diff_layer_dirs(mm_in, cc_in) {
     return dirs;
 }
 
-# The rootfs path of container `id`: the merged overlay if this process holds one, or the path it
-# would have. Returns 0 for an unknown container.
+# The rootfs path of container `id`: its merged overlay while that is mounted, by whichever process, or
+# the path that a container without one has. Returns 0 for an unknown container.
 fn container_manager_get_rootfs(mgr, id) {
     var mm: ContainerManager = mgr;
     # Resolve id-or-name → the real id (the dir + internals key use the id).
@@ -2744,9 +2821,14 @@ fn container_manager_get_rootfs(mgr, id) {
     var ci = map_get(mm.internals, cc.id);
     if (ci != 0) {
         var cint: ContainerInternals = ci;
-        if (cint.overlay != 0) { return load64(cint.overlay + 0); }   # OverlayPaths.merged
+        if (cint.overlay != 0) {
+            var ov: OverlayPaths = cint.overlay;
+            return ov.merged;
+        }
     }
-    return _container_cat2(_cm_container_dir(mm.root, cc.id), "/rootfs");
+    var croot = _cm_container_dir(mm.root, cc.id);
+    if (_stor_overlay_mounted(croot) == 1) { return _container_cat2(croot, "/merged"); }
+    return _container_cat2(croot, "/rootfs");
 }
 
 # Whole-file logs (rust-old: logs, container.rs:1191). scan_policy does not
@@ -2783,7 +2865,8 @@ fn container_manager_log_tail(mgr, id, n) {
 #[must_use]
 fn container_manager_wait(mgr, id) {
     var mm: ContainerManager = mgr;
-    var ci = map_get(mm.internals, id);
+    var real = _cm_real_id(mgr, id);
+    var ci = map_get(mm.internals, real);
     if (ci == 0) { return 0; }
     var cint: ContainerInternals = ci;
     # A detached container has no cached result — block on the child, then
@@ -2797,6 +2880,7 @@ fn container_manager_wait(mgr, id) {
             cc.state = CONTAINER_STATE_STOPPED;
             cc.pid = 0 - 1;
         }
+        _cm_disconnect_network(mgr, real);
         _cm_persist(mgr);
         var res = container_exec_result_new(code, "", "", 0, 0);
         cint.exec_result = res;

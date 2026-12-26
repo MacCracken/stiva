@@ -49,13 +49,14 @@ container disconnects.
 **`stiva run` has no `-p` flag**, and passing one is a usage error, not a silent no-op. Port specs
 reach the network manager through `network_manager_connect_container`'s `port_specs` argument, which
 nothing in stiva calls yet. An ansamblu file's `ports = [...]` is parsed and goes no further. The flag
-is roadmap v3.2.2, and attaching it to a container is v3.3.1.
+is roadmap v3.2.3, and attaching it to a container is v3.3.1.
 
 ## Rootless Networking
 
 An unprivileged container cannot create a veth pair, so rootless containers get a userspace
 network stack instead — **slirp4netns** or **pasta**, spawned as a daemon alongside the
-container and torn down with it.
+container. pasta ends with the container. slirp4netns does not: `stop`, `rm` and `prune` end it, so a
+container that ended by itself keeps one until then (roadmap v3.2.2).
 
 ⚠️ **Only on the `run -d` path.** `_cm_start_rootless_net` is called from inside the detach
 branch of `container_manager_start`, so a
@@ -68,8 +69,8 @@ var h = start_rootless_network(preference, pid, port_mappings, log_path);
 stop_rootless_network(h);
 ```
 
-The helper binaries are looked up on `PATH`; if neither is present, rootless containers run
-without outbound networking rather than failing to start.
+The helper binaries are looked up on `PATH` and started from `/usr/bin`, `/usr/local/bin` or `/bin`. If
+neither is present, rootless containers run without outbound networking rather than failing to start.
 
 ## IPv6 Dual-Stack
 

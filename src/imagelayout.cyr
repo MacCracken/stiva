@@ -120,43 +120,53 @@ fn oci_config_object_jv(env, cmd, entrypoint, workdir, user, exposed_ports, labe
 # ── What an image says about running it ──
 #
 # The `config` object of an image's config blob, plus the platform it was built for.
-# Raw offsets and no `struct`: a new struct moves the ids after it, and an id landing
-# on 20/21 reads garbage silently (docs/architecture/001-cycc-struct-id-miscompile.md).
-#   entrypoint@0 cmd@8 env@16 exposed@40 : vec<cstr>, never 0
-#   labels@48                            : alternating [k,v] vec<cstr>, never 0
-#   workdir@24 user@32 arch@56 os@64     : cstr, or 0 when unset
+# entrypoint, cmd, env and exposed are vecs of cstrs and labels an alternating [k, v] vec, none of
+# them ever 0. workdir, user, arch and os are cstrs, or 0 when unset.
+struct ImageConfig {
+    entrypoint;
+    cmd;
+    env;
+    workdir;
+    user;
+    exposed;
+    labels;
+    arch;
+    os;
+}
+
 fn image_config_new() {
-    var c = alloc(72);
-    store64(c, vec_new());
-    store64(c + 8, vec_new());
-    store64(c + 16, vec_new());
-    store64(c + 24, 0);
-    store64(c + 32, 0);
-    store64(c + 40, vec_new());
-    store64(c + 48, vec_new());
-    store64(c + 56, 0);
-    store64(c + 64, 0);
-    return c;
+    var p = alloc(72);
+    var c: ImageConfig = p;
+    c.entrypoint = vec_new();
+    c.cmd = vec_new();
+    c.env = vec_new();
+    c.workdir = 0;
+    c.user = 0;
+    c.exposed = vec_new();
+    c.labels = vec_new();
+    c.arch = 0;
+    c.os = 0;
+    return p;
 }
 
 # The image's Entrypoint: a vec<cstr>, empty when unset.
-fn image_config_entrypoint(c) { return load64(c); }
+fn image_config_entrypoint(c) { var ic: ImageConfig = c; return ic.entrypoint; }
 # The image's Cmd: a vec<cstr>, empty when unset.
-fn image_config_cmd(c) { return load64(c + 8); }
+fn image_config_cmd(c) { var ic: ImageConfig = c; return ic.cmd; }
 # The image's Env: a vec of "KEY=value" cstrs, empty when unset.
-fn image_config_env(c) { return load64(c + 16); }
+fn image_config_env(c) { var ic: ImageConfig = c; return ic.env; }
 # The image's WorkingDir, or 0.
-fn image_config_workdir(c) { return load64(c + 24); }
+fn image_config_workdir(c) { var ic: ImageConfig = c; return ic.workdir; }
 # The image's User, or 0.
-fn image_config_user(c) { return load64(c + 32); }
+fn image_config_user(c) { var ic: ImageConfig = c; return ic.user; }
 # The image's ExposedPorts as "port/proto" cstrs.
-fn image_config_exposed(c) { return load64(c + 40); }
+fn image_config_exposed(c) { var ic: ImageConfig = c; return ic.exposed; }
 # The image's Labels as an alternating [k,v] vec.
-fn image_config_labels(c) { return load64(c + 48); }
+fn image_config_labels(c) { var ic: ImageConfig = c; return ic.labels; }
 # The architecture the image was built for, or 0.
-fn image_config_arch(c) { return load64(c + 56); }
+fn image_config_arch(c) { var ic: ImageConfig = c; return ic.arch; }
 # The OS the image was built for, or 0.
-fn image_config_os(c) { return load64(c + 64); }
+fn image_config_os(c) { var ic: ImageConfig = c; return ic.os; }
 
 # Append the strings of array `key` in `o` to `out`. Returns 1, or 0 for a value that
 # is neither an array of strings nor absent. JSON null is absent: Docker writes it.
@@ -201,8 +211,9 @@ fn image_config_parse(buf, len) {
     var arch = _il_cfg_str(v, "architecture");
     var os = _il_cfg_str(v, "os");
     if (arch == 0 - 1 || os == 0 - 1) { return 0; }
-    store64(c + 56, arch);
-    store64(c + 64, os);
+    var ic: ImageConfig = c;
+    ic.arch = arch;
+    ic.os = os;
     var o = bayan_json_v_obj_get_by_cstr(v, "config");
     if (o == 0) { return c; }
     if (json_v_is_null(o) == 1) { return c; }
@@ -213,8 +224,8 @@ fn image_config_parse(buf, len) {
     var wd = _il_cfg_str(o, "WorkingDir");
     var user = _il_cfg_str(o, "User");
     if (wd == 0 - 1 || user == 0 - 1) { return 0; }
-    store64(c + 24, wd);
-    store64(c + 32, user);
+    ic.workdir = wd;
+    ic.user = user;
     var ports = bayan_json_v_obj_get_by_cstr(o, "ExposedPorts");
     if (ports != 0) {
         if (json_v_is_obj(ports) == 1) {
@@ -385,12 +396,24 @@ fn _il_index_path(root) {
     return _img_cat2(root, "/index.json");
 }
 
-# Atomic write via a temp file + rename (mirrors the blob-store idiom).
-fn _il_atomic_write(path, data, len) {
-    var tmp = _img_cat2(path, ".tmp");
-    if (file_write_all(tmp, data, len) < 0) { return 0; }
-    if (sys_rename(tmp, path) < 0) { return 0; }
-    return 1;
+# ── the store's two locks ──
+#
+# Every stiva command is a process of its own, and a store is changed by many. Whoever adds an image
+# takes them in this order. A sweep already has the second when it wants the first, so it never waits
+# for it: two that wait for each other would do so for ever.
+#
+#   .store.lock  shared, from an image's first blob to its line in the index. Until that line is
+#                there nothing says that the blobs are wanted.
+#   .index.lock  exclusive, for every read of index.json that a rewrite follows. Two that overlap
+#                each write back what they read, and the image one of them added is lost.
+
+# Keep the store's blobs from being swept while an image is added. Returns the fd for `_img_unlock`.
+fn _il_hold_blobs(store) {
+    return _img_lock(_img_cat2(image_store_root(store), "/.store.lock"), LOCK_SH);
+}
+
+fn _il_lock_index(store) {
+    return _img_lock(_img_cat2(image_store_root(store), "/.index.lock"), LOCK_EX);
 }
 
 # Read a JTAG_STR field `key` (cstr) from obj `v` as a fresh cstr, or 0 if the
@@ -409,7 +432,7 @@ fn image_store_write_oci_layout(store) {
     var o = json_v_obj_new();
     json_v_obj_set(o, str_from("imageLayoutVersion"), json_v_str_new(str_from(oci_image_layout_version())));
     var s = json_v_build(o);
-    return _il_atomic_write(path, str_data(s), str_len(s));
+    return _img_write_atomic(path, str_data(s), str_len(s), 420);
 }
 
 # Parse index.json into its root jv object, or 0 (absent/empty/unparsable). Uses
@@ -511,7 +534,7 @@ fn _il_manifest_descriptor_jv(store, image, manifest_size) {
         }
     }
     if (arch == 0 || os == 0) {
-        # The host platform, without a Platform struct-field read, which cycc miscompiles in this fn.
+        # The host platform.
         arch = host_arch();
         os = "linux";
     }
@@ -607,14 +630,23 @@ fn _il_index_rewrite(store, images) {
     json_v_obj_set(root, str_from("mediaType"), json_v_str_new(str_from(media_oci_index())));
     json_v_obj_set(root, str_from("manifests"), manifests);
     var s = json_v_build_pretty(root, 2);
-    return _il_atomic_write(_il_index_path(image_store_root(store)), str_data(s), str_len(s));
+    return _img_write_atomic(_il_index_path(image_store_root(store)), str_data(s), str_len(s), 420);
 }
 
 # Add or replace an image in index.json (replaces any entry with the same
 # full_ref), ensuring the oci-layout marker exists. Precondition: the image's
 # manifest/config/layer blobs are already stored and manifest_digest is set
 # (import and tag guarantee this). Returns 1/0.
+#
+# A caller of its own holds the blobs from the first it stores (`_il_hold_blobs`), as those here do.
 fn image_store_add_to_index(store, image) {
+    var lock = _il_lock_index(store);
+    var rc = _il_index_add(store, image);
+    _img_unlock(lock);
+    return rc;
+}
+
+fn _il_index_add(store, image) {
     # Refuse to clobber a present-but-unparseable index — otherwise the load →
     # dedup → rewrite below would drop every other image (their blobs orphaned).
     # An absent index is fine (this add creates it). `remove` is already safe
@@ -634,13 +666,9 @@ fn image_store_add_to_index(store, image) {
     # render as "repo:latest" and, keyed on that alone, the second would silently
     # evict the first — different content under one key, with the first image's
     # blobs orphaned until gc.
-    # ImageRef.digest by RAW OFFSET (@24). An ImageRef obtained from a wrapper
-    # function, stored in a typed local and then field-read, is the exact form
-    # CLAUDE.md's 2026-07-24 note records reading back as garbage under the live
-    # cycc struct-id miscompile — and this file already avoids a Platform field
-    # read for the same reason. Consistent with _img_manifest_digest above.
+    var new_ir: ImageRef = _image_reference(image);
     var new_pinned = 0;
-    if (load64(_image_reference(image) + 24) != 0) { new_pinned = 1; }
+    if (new_ir.digest != 0) { new_pinned = 1; }
 
     var images = image_store_load_index(store);
     var kept = vec_new();
@@ -677,8 +705,21 @@ fn image_store_list(store) {
     return image_store_load_index(store);
 }
 
-# Sweep unreferenced blobs: for each hex in blobs/sha256, form "sha256:{hex}" and unlink when it
-# is not in `referenced`, a vec of digests. Returns the count removed.
+# Sweep the blobs that none of `images` refers to, a load of the index made under its lock, which the
+# caller still holds. Returns the count removed, or -2, having removed nothing, while another process
+# is adding an image: the blobs it has stored so far are in no index. They are left for the next `gc`,
+# because a pull can take minutes and waiting for it would look like a hang.
+fn _il_sweep(store, images) {
+    var root = image_store_root(store);
+    var lock = _img_lock(_img_cat2(root, "/.store.lock"), LOCK_EX | LOCK_NB);
+    if (lock == 0 - 2) { return 0 - 2; }
+    var removed = _il_sweep_blobs(root, _il_referenced_digests(images));
+    _img_unlock(lock);
+    return removed;
+}
+
+# For each hex in blobs/sha256, form "sha256:{hex}" and unlink when it is not in `referenced`, a vec
+# of digests. Returns the count removed.
 fn _il_sweep_blobs(root, referenced) {
     var wanted = map_new();
     var ri = 0;
@@ -736,10 +777,11 @@ fn _il_index_is_complete(store, images) {
     return 0;
 }
 
-# Remove an image by id (config digest), drop now-unreferenced blobs, and
-# rewrite index.json. Returns 1 on success, -1 when no image has `id`, 0 on a
-# rewrite failure or an index that cannot be fully read. Shared blobs
-# (config/manifest/layers) survive.
+# Remove an image by id (config digest): rewrite index.json, then drop the
+# blobs nothing refers to any more. Returns 1 on success, -1 when no image has
+# `id`, 0 on a rewrite failure or an index that cannot be fully read. Shared
+# blobs (config/manifest/layers) survive, and so do all of them while another
+# process is adding an image: see `_il_sweep`.
 fn image_store_remove(store, id) {
     var ids = map_new();
     map_set(ids, id, 1);
@@ -750,7 +792,13 @@ fn image_store_remove(store, id) {
 # rewrite: one at a time, each removal reloads the index and sweeps every blob, which took `prune`
 # 5 minutes and 5.5 GiB of heap at 1,000 images. Returns 1, -1 when none matched, or 0.
 fn image_store_remove_set(store, ids) {
-    var root = image_store_root(store);
+    var lock = _il_lock_index(store);
+    var rc = _il_remove_set(store, ids);
+    _img_unlock(lock);
+    return rc;
+}
+
+fn _il_remove_set(store, ids) {
     var images = image_store_load_index(store);
     # A rewrite from a partial load would drop what did not load, for good.
     if (_il_index_is_complete(store, images) == 0) { return 0; }
@@ -764,8 +812,10 @@ fn image_store_remove_set(store, ids) {
         i = i + 1;
     }
     if (vec_len(kept) == before) { return 0 - 1; }
-    _il_sweep_blobs(root, _il_referenced_digests(kept));
+    # The index first: one that still names an image whose blobs have gone cannot be read in full,
+    # and refuses every later removal.
     if (_il_index_rewrite(store, kept) == 0) { return 0; }
+    _il_sweep(store, kept);
     return 1;
 }
 
@@ -774,7 +824,13 @@ fn image_store_remove_set(store, ids) {
 # went by id alone, so `rmi b:v2` also deleted the image under every other name it had.
 # Returns 1, -1 when `found` is not in the index, or 0 when the index cannot be rewritten.
 fn image_store_remove_ref(store, found) {
-    var root = image_store_root(store);
+    var lock = _il_lock_index(store);
+    var rc = _il_remove_ref(store, found);
+    _img_unlock(lock);
+    return rc;
+}
+
+fn _il_remove_ref(store, found) {
     var images = image_store_load_index(store);
     # A rewrite from a partial load would drop what did not load, for good.
     if (_il_index_is_complete(store, images) == 0) { return 0; }
@@ -792,8 +848,8 @@ fn image_store_remove_ref(store, found) {
         i = i + 1;
     }
     if (dropped == 0) { return 0 - 1; }
-    _il_sweep_blobs(root, _il_referenced_digests(kept));
-    if (_il_index_rewrite(store, kept) == 0) { return 0; }
+    if (_il_index_rewrite(store, kept) == 0) { return 0; }      # and then the blobs, as above
+    _il_sweep(store, kept);
     return 1;
 }
 
@@ -810,11 +866,15 @@ fn image_store_has_id(store, id) {
 #
 # Returns -1 without touching anything when the index cannot be fully read. An image the index
 # names but the load could not resolve contributes no roots, so sweeping would delete blobs
-# that are still wanted, and an unparseable index would delete every blob.
+# that are still wanted, and an unparseable index would delete every blob. Returns -2, likewise,
+# while another process is adding an image.
 fn image_store_gc(store) {
+    var lock = _il_lock_index(store);
     var images = image_store_load_index(store);
-    if (_il_index_is_complete(store, images) == 0) { return 0 - 1; }
-    return _il_sweep_blobs(image_store_root(store), _il_referenced_digests(images));
+    var rc = 0 - 1;
+    if (_il_index_is_complete(store, images) == 1) { rc = _il_sweep(store, images); }
+    _img_unlock(lock);
+    return rc;
 }
 
 # Import a rootfs tar as a single-layer OCI image (rust-old: import_rootfs +
@@ -822,8 +882,15 @@ fn image_store_gc(store) {
 # image config blob (rootfs.diff_ids = the UNCOMPRESSED tar digest, per spec), an
 # OCI manifest blob, the oci-layout marker, and an index.json entry under
 # reference `local/<name>:<tag>`. Returns the Image*, or 0 on failure (detail to
-# stderr). Synchronous — gzip via sankoch, sha256 via sigil. 64 MiB tar cap.
+# stderr). Synchronous — gzip via sankoch, sha256 via sigil.
 fn image_import(store, tar_path, name, tag) {
+    var hold = _il_hold_blobs(store);
+    var image = _il_import(store, tar_path, name, tag);
+    _img_unlock(hold);
+    return image;
+}
+
+fn _il_import(store, tar_path, name, tag) {
     # Whole-file read (SEEK_END-sized) — a rootfs tar can exceed any fixed cap
     # (base images run well past 64 MiB), and a truncated read would produce a
     # self-consistent but silently-incomplete image.
@@ -841,9 +908,6 @@ fn image_import(store, tar_path, name, tag) {
 
     var gzcap = tarlen + tarlen / 50 + 8192;
     var gzbuf = alloc(gzcap);
-    # Streaming encoder, NOT the batch `gzip_compress` — the latter corrupts any
-    # input past 1 MiB (see `_stor_gzip_compress` in storage.cyr), which is every
-    # real rootfs tar.
     var gzlen = _stor_gzip_compress(tarbuf, tarlen, gzbuf, gzcap);
     if (gzlen < 0) {
         stiva_err_print(STIVA_ERR_STORAGE, "failed to gzip import tar");
@@ -901,6 +965,13 @@ fn image_import(store, tar_path, name, tag) {
 # config/layer blobs are shared — same manifest_digest), and re-indexes. Returns
 # 1, 0 (source not found), -2 (new ref unparseable), -3 (index save failure).
 fn image_store_tag(store, source, new_ref) {
+    var hold = _il_hold_blobs(store);
+    var rc = _il_tag(store, source, new_ref);
+    _img_unlock(hold);
+    return rc;
+}
+
+fn _il_tag(store, source, new_ref) {
     var found = image_store_find(store, source);
     if (found == 0) { return 0; }
     var parsed = image_ref_parse(new_ref);
@@ -961,19 +1032,19 @@ fn image_store_save_archive(store, ref_or_id, out_path) {
     var idx_s = json_v_build(idx);
     vec_push(entries, _tar_entry_new("index.json", 48, 420, 0, 0, str_len(idx_s), str_data(idx_s)));
 
-    # blobs: manifest, config, then each layer. Image/Layer fields are read via
-    # raw-offset accessors — cycc miscompiles the struct-field access in this fn.
-    var me = _il_blob_tar_entry(store, _img_manifest_digest(found));
+    # blobs: manifest, config, then each layer.
+    var fi: Image = found;
+    var me = _il_blob_tar_entry(store, fi.manifest_digest);
     if (me == 0) { return 0 - 1; }
     vec_push(entries, me);
-    var ce = _il_blob_tar_entry(store, _img_id(found));
+    var ce = _il_blob_tar_entry(store, fi.id);
     if (ce == 0) { return 0 - 1; }
     vec_push(entries, ce);
-    var layers = _img_layers(found);
+    var layers = fi.layers;
     var lj = 0;
     while (lj < vec_len(layers)) {
-        var ll = vec_get(layers, lj);
-        var le = _il_blob_tar_entry(store, _layer_digest(ll));
+        var ll: Layer = vec_get(layers, lj);
+        var le = _il_blob_tar_entry(store, ll.digest);
         if (le == 0) { return 0 - 1; }
         vec_push(entries, le);
         lj = lj + 1;
@@ -1082,8 +1153,6 @@ fn _il_docker_add_layer(store, dir, lname, layer_descs, layers) {
     var ulen = load64(llc);
     var gzcap = ulen + ulen / 50 + 8192;
     var gzbuf = alloc(gzcap);
-    # Streaming encoder — see `_stor_gzip_compress` (storage.cyr) for why the
-    # batch `gzip_compress` cannot be used on a layer tar.
     var gzlen = _stor_gzip_compress(lbuf, ulen, gzbuf, gzcap);
     if (gzlen < 0) { return 0; }
     var ldigest = sha256_digest(gzbuf, gzlen);
@@ -1178,6 +1247,13 @@ fn _il_load_docker_archive(store, dir) {
 # Load every image in the oci-archive or docker-archive at `path` into the store. Returns how many
 # it added, or -1 with the detail printed.
 fn image_store_load_archive(store, path) {
+    var hold = _il_hold_blobs(store);
+    var count = _il_load_archive(store, path);
+    _img_unlock(hold);
+    return count;
+}
+
+fn _il_load_archive(store, path) {
     var len_cell = alloc(8);
     var tarbuf = _img_read_file(path, len_cell);
     if (tarbuf == 0) {
@@ -1255,6 +1331,13 @@ fn _il_pull_blob(client, store, ref, digest, size) {
 #    the safe default; a flag to opt in belongs with the CLI work in Inc-10.
 fn image_store_pull(client, store, ref) {
     if (client == 0 || store == 0 || ref == 0) { return 0; }
+    var hold = _il_hold_blobs(store);
+    var image = _il_pull(client, store, ref);
+    _img_unlock(hold);
+    return image;
+}
+
+fn _il_pull(client, store, ref) {
     if (_il_ref_is_local(ref) == 1) {
         stiva_err_print(STIVA_ERR_INVALID_REFERENCE, "`local` is this store, not a registry to pull from");
         return 0;
@@ -1321,11 +1404,11 @@ fn image_store_pull(client, store, ref) {
     }
 
     # 5. Image record — id is the config digest (oracle image.rs:218).
-    # created_at is epoch SECONDS (image.cyr:272-278) — clock_epoch_secs, not
-    # clock_now_ns, which is monotonic uptime in ns (lib/chrono.cyr:10-15) and
-    # would record an image as created a few seconds after boot, in 1970.
+    # created_at is epoch SECONDS (see `image_new`) — clock_epoch_secs, not
+    # clock_now_ns, which is monotonic uptime in ns and would record an image as
+    # created a few seconds after boot, in 1970.
     # Note it is not durable: index.json carries no `created` field, so
-    # image_store_load_index reconstructs it as 0 (imagelayout.cyr:363).
+    # image_store_load_index reconstructs it as 0.
     var image = image_new(cfg_digest, ref, total, layers, clock_epoch_secs());
     _img_set_manifest_digest(image, mdigest);
 

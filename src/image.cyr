@@ -320,7 +320,7 @@ fn image_new(id, reference, size_bytes, layers, created_at) {
     ii.size_bytes = size_bytes;
     ii.layers = layers;
     ii.created_at = created_at;
-    store64(im + 40, 0);      # manifest_digest @40 — raw store (see _img_set_manifest_digest)
+    ii.manifest_digest = 0;
     return im;
 }
 
@@ -349,12 +349,8 @@ fn digest_hex(digest) {
 # Local image storage with content-addressable blob store. Only the
 # `root` path is held (rust-old: struct ImageStore { root }).
 #
-# The store is an 8-byte heap cell holding the root cstr pointer. A
-# SINGLE-field struct is deliberately NOT used: Cyrius miscompiles
-# field access through a pointer-annotated local for a 1-field struct
-# (it scalar-replaces the sole field into a register, so `s.root = v`
-# never reaches memory). We use explicit load64/store64 on the cell,
-# via the _img_store_root helper, to sidestep that.
+# The store is an 8-byte heap cell holding the root cstr pointer, read through
+# _img_store_root.
 
 # Root cstr for a store cell.
 #[must_use]
@@ -414,8 +410,8 @@ fn _img_blob_path(root, digest) {
 fn _img_private_dir(path) {
     sys_mkdir(path, 448);
     if (_stor_lkind(path) != 16384) { return 0; }
-    if (sys_lstat(path, _stor_sb) == 0) {
-        if ((_stor_st_mode(_stor_sb) & 63) != 0) { sys_chmod(path, 448); }
+    if (sys_lstat(path, &_stor_sb) == 0) {
+        if ((_stor_st_mode(&_stor_sb) & 63) != 0) { sys_chmod(path, 448); }
     }
     return 0;
 }
@@ -429,6 +425,33 @@ fn _img_scratch_path(path, suffix) {
     str_builder_add_cstr(sb, ".");
     str_builder_add_int(sb, sys_getpid());
     return str_cstr(str_builder_build(sb));
+}
+
+# What a lock that another process holds answers under LOCK_NB, on Linux and Windows.
+const _IMG_EAGAIN = 11;
+
+# Lock the file at `path`, making it if it is not there: LOCK_EX or LOCK_SH, with LOCK_NB not to wait.
+# Every stiva command is a process of its own, and what several of them change needs one of these.
+# Returns an fd for `_img_unlock`, or:
+#   -2 when another holds it and LOCK_NB was given
+#   -1 when there is no lock to be had, as on NFS without a lock service. The caller then goes on
+#      without one, as for the state and the schedule: one process alone is safe.
+fn _img_lock(path, how) {
+    var fd = file_open(path, O_RDWR | O_CREAT | O_CLOEXEC, 384);
+    if (fd < 0) { return 0 - 1; }
+    var r = xflock(fd, how);
+    if (r == 0) { return fd; }
+    file_close(fd);
+    if (r == 0 - _IMG_EAGAIN) { return 0 - 2; }
+    return 0 - 1;
+}
+
+# Release what `_img_lock` answered, which for a lock that was not had is nothing. Unlocked and not
+# just closed: a process forked in between has the same open file, and would keep the lock.
+fn _img_unlock(fd) {
+    file_unlock(fd);
+    file_close(fd);
+    return 0;
 }
 
 # The newest `cap - 1` bytes of the file at `path`, NUL-terminated, with their length in `out_len`.
@@ -599,54 +622,49 @@ fn image_store_blob_size(store, digest) {
 #   * A missing/absent index file is Rust `Ok(vec![])` → we return a fresh
 #     empty vec, never an error sentinel.
 
-# Read the `reference` field (ImageRef*) of an Image*. A 5-field struct is
-# safe to access through a pointer-annotated local, but this named helper
-# keeps the index code readable and localizes the field layout.
+# Read the `reference` field (ImageRef*) of an Image*.
 #[must_use]
 fn _image_reference(image) {
     var ii: Image = image;
     return ii.reference;
 }
 
-# manifest_digest lives at offset 40 (Image's 6th field). Access it via raw
-# load64/store64 rather than the struct field: cycc miscompiles this field's
-# access in SOME function contexts (a struct-id collision — the same class as
-# the ImageStore single-field workaround above), reading/writing garbage while
-# other contexts compile it fine. The raw offset is always correct, so every
-# manifest_digest read/write routes through these two accessors.
+# `Image.manifest_digest`, 0 until the store has assembled a manifest.
 #[must_use]
 fn _img_manifest_digest(image) {
-    return load64(image + 40);
+    var ii: Image = image;
+    return ii.manifest_digest;
 }
 
 fn _img_set_manifest_digest(image, digest) {
-    store64(image + 40, digest);
+    var ii: Image = image;
+    ii.manifest_digest = digest;
     return 0;
 }
 
-# Raw-offset accessors for Image.id (@0) and Image.layers (@24), and Layer.digest
-# (@0). Same cycc-miscompile guard as _img_manifest_digest: some function
-# contexts (e.g. image_store_save_archive) miscompile the struct-field access to
-# these fields, so callers in those contexts read them via these accessors.
+# `Image.id`, `Image.layers` and `Layer.digest`.
 #[must_use]
 fn _img_id(image) {
-    return load64(image + 0);
+    var ii: Image = image;
+    return ii.id;
 }
 
 #[must_use]
 fn _img_layers(image) {
-    return load64(image + 24);
+    var ii: Image = image;
+    return ii.layers;
 }
 
 #[must_use]
 fn _layer_digest(layer) {
-    return load64(layer + 0);
+    var ll: Layer = layer;
+    return ll.digest;
 }
 
 # Read the whole file at `path` into a fresh buffer (SEEK_END-sized, so no
-# maxlen truncation — an integrity check must hash the ENTIRE blob, and layer
-# blobs can exceed image_import's 64 MiB read cap). Writes the byte length to
-# `out_len`; returns the buffer, or 0 (out_len < 0) on open/seek failure.
+# maxlen truncation — an integrity check must hash the ENTIRE blob, whatever its
+# size). Writes the byte length to `out_len`; returns the buffer, or 0
+# (out_len < 0) on open/seek failure.
 fn _img_read_file(path, out_len) {
     var fd = file_open(path, 0, 0);            # O_RDONLY
     if (fd < 0) { store64(out_len, fd); return 0; }

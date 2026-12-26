@@ -19,7 +19,7 @@ Stiva supports rootless operation via Linux user namespaces. When `rootless` is 
 
 ⛔ **`rootless` is a config field that `build_sandbox` never reads**.
 It feeds only the mount and namespace lists on `RuntimeSpec`, and **both are still write-only**
-(roadmap v3.2.2 and v3.4.1). stiva creates no user namespace of its own.
+(roadmap v3.2.3 and v3.4.1). stiva creates no user namespace of its own.
 
 The rootless *network* helper is real, but it is selected independently — by `is_unprivileged()`,
 from the real uid and capabilities, not from this flag.
@@ -32,32 +32,36 @@ idmap work is assembled ahead of the consumer that will use it.
 ## Seccomp Filters
 
 kavach applies a seccomp-bpf filter to restrict the syscalls available inside a container, on `run`
-with either backend and on `run -d`, and every path sets NO_NEW_PRIVS. It is a deny list: a payload
+and `run -d` with either backend, and every path sets NO_NEW_PRIVS. It is a deny list: a payload
 calling `mount`, `unshare`, `ptrace` and the like is killed, and the container exits 159.
 
-⛔ `exec` installs no filter. The OCI backend, the default wherever runc is installed, also bounds a
-container to 12 capabilities and masks `/proc`. `run -d` and the process backend do not: they hold
-every capability in a user namespace, on the host's PID namespace. SECURITY.md has the table.
+⛔ `exec` installs no filter, and holds every capability in the container's user namespace. Both
+backends bound a container to 12 capabilities. The OCI backend, the default wherever runc is
+installed, also gives it a PID namespace and a masked `/proc`; the process backend leaves it on the
+host's PID namespace with no `/proc`. SECURITY.md has the table.
 
 The policy is part of the `SandboxPolicy` passed to kavach, and it is reflected in the security
 score, which describes the policy and not the path a container took.
 
 ## Landlock
 
-⛔ **Landlock is not currently enabled for stiva containers.**
+⛔ **stiva sets no Landlock file rule, so Landlock bounds no container's files.**
 
-kavach implements it (`security_apply_landlock`, `policy_landlock_add`), but `build_sandbox`
-builds its sandbox from `policy_basic()`, which carries **no landlock
-rules** — and kavach applies no ruleset at all when the rule count is zero. No stiva code path
-calls `policy_landlock_add`; the only occurrence of the word in `src/` is a comment.
+`build_sandbox` builds its sandbox from `policy_basic()`, which carries **no Landlock rules**, and no
+stiva code path calls kavach's `policy_landlock_add`.
 
-Filesystem confinement today comes from the **rootfs entry (chroot) and the mount namespace**,
-not from Landlock. Do not rely on a Landlock boundary that is not being installed.
+What there is: kavach puts every payload of the **process backend** in a Landlock domain of its own,
+whatever the policy says. Such a payload shares the host's PID namespace, and the domain is what
+stops it signalling a process outside the container or opening its `/proc/<pid>/root`. `exec` into
+it is outside that domain.
+
+Filesystem confinement comes from the **rootfs entry (`pivot_root`, or runc's) and the mount
+namespace**, not from Landlock.
 
 ## Credential Management
 
 > ⚠️ **Containers currently receive no secrets.** This is the single largest gap in the
-> port, and it is roadmap **v3.2.2**. Concretely: `secrets` serializes as an empty
+> port, and it is roadmap **v3.2.3**. Concretely: `secrets` serializes as an empty
 > array, **nothing in stiva threads one into `build_sandbox`**, and `stiva run` registers no
 > `-s` flag — passing one is a usage error, not a silent no-op.
 >
@@ -90,7 +94,7 @@ never by the text that matched, and the run keeps its exit status:
 [WARN] output scan: 1 finding(s), worst critical: cloud_credential
 ```
 
-What it does with a finding depends on the finding. Measured against kavach 3.14.5:
+What it does with a finding depends on the finding. Measured against kavach 3.14.10:
 
 | Output holds | What happens |
 |---|---|
@@ -99,7 +103,7 @@ What it does with a finding depends on the finding. Measured against kavach 3.14
 | A Slack token, `password=…` | ⚠ not detected, so printed with no warning |
 
 A container whose config carries a `scan_policy` is held to that policy instead, so a caller that wants
-a run refused can have it. Nothing on the CLI sets one yet (roadmap v3.2.2).
+a run refused can have it. Nothing on the CLI sets one yet (roadmap v3.2.3).
 
 ⚠ It does **not** cover `stiva run -d` or `stiva exec`, which take different paths
 (`sandbox_spawn` and stiva's own `nsenter` respectively) and are ungated. A detached container's log
@@ -122,7 +126,7 @@ It is **opt-in** because scanning changes what `logs` prints, which should never
 happen behind an operator's back. The per-container `scan_policy` the Rust original gated
 this on is round-tripped through `state.json` and honoured by `logs`, but ⛔ **nothing sets it
 yet**: there is no `run` flag and no Stivafile key, so it is always absent in practice (roadmap
-v3.2.2). **`--scan` is
+v3.2.3). **`--scan` is
 therefore the only way to scan a log today.**
 
 The library entry point is `scan_output(result, policy)` in `src/runtime.cyr`, with
@@ -169,16 +173,17 @@ Factors that increase the score:
 1. **Minimal base images** -- use small base images (e.g., `alpine`) to reduce attack surface.
 2. **Non-root user** -- ⛔ **not yet enforced.** `user = "nobody"` in Stivafile `[config]` is
    recorded in the image config and in `state.json`, but `RuntimeSpec.user` has no reader, so
-   nothing drops privileges before exec (roadmap v3.2.2). **Until it lands, treat every container as running as root** and rely on
+   nothing drops privileges before exec (roadmap v3.2.3). **Until it lands, treat every container as running as root** and rely on
    the sandbox boundary, not the user field.
 3. **Read-only rootfs** -- ⛔ **not available.** `read_only_rootfs` is hardcoded off, and no flag sets
-   it (roadmap v3.2.2).
+   it (roadmap v3.2.3).
 4. **Resource limits** -- ⛔ **not available from the CLI.** `SandboxPolicy` carries memory, CPU and
-   PID limits, and no flag sets them (roadmap v3.2.2).
+   PID limits, and no flag sets them (roadmap v3.2.3).
 5. **Dependency auditing** -- run `cyrius audit` regularly on stiva itself.
 6. **Image provenance** -- verify image digests after pull. Stiva stores and validates content digests for all layers.
-7. **Network isolation** -- a container has no network of its own yet (roadmap v3.3.1).
-8. **Secret rotation** -- planned, once secret injection lands (v3.2.2). Until then,
+7. **Network isolation** -- a container is in a network namespace of its own with nothing in it, so it
+   reaches nothing. Attaching one to a network is roadmap v3.3.1.
+8. **Secret rotation** -- planned, once secret injection lands (v3.2.3). Until then,
    treat any credential a container can read as baked in and rotate it out of band.
 
 ## Further Reading

@@ -426,4 +426,4 @@ fn main(): i64 {
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

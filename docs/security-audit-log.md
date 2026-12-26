@@ -44,7 +44,7 @@ Each entry records:
 - **Vector**: Crafted `gitRepoVolume` spec allows arbitrary command execution on the host
 - **Status**: not-applicable
 - **Audit date**: 2026-04-02
-- **Notes**: stiva does not support `gitRepoVolume` or any volume that fetches remote content. It has no volumes at all yet (roadmap v3.2.2). No action required.
+- **Notes**: stiva does not support `gitRepoVolume` or any volume that fetches remote content. It has no volumes at all yet (roadmap v3.2.3). No action required.
 
 ---
 
@@ -93,4 +93,5 @@ the bug back and watching them fail.
 
 **Found and not fixed here**, because they need another repo or are feature work: the default
 foreground path has no seccomp or NO_NEW_PRIVS, Landlock is not applied, and containers run as root.
-All three are in SECURITY.md and on the roadmap.
+Since then the filter and NO_NEW_PRIVS arrived with kavach 3.14.4 and Landlock's domain on the process
+backend with 3.14.8. Containers still run as root. SECURITY.md says what each path holds today.

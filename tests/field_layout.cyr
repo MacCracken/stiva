@@ -1,0 +1,54 @@
+# Typed field reads against words placed by hand, for every test unit that has the image module.
+#
+# cyrius once read a wrong word here, silently, and which struct it hit depended on what else was in
+# the unit (docs/architecture/001-cycc-struct-id-miscompile.md). So each unit runs this for itself.
+# A constructor's own result would match a wrong read of it: the expected words are written by
+# offset, and read back by offset where the source writes them.
+
+# A block of `n` words holding 1001, 1002, …
+fn _lay_words(n) {
+    var p = alloc(n * 8);
+    var i = 0;
+    while (i < n) { store64(p + i * 8, 1001 + i); i = i + 1; }
+    return p;
+}
+
+# An ImageRef that reaches its reader through a second function, which is one of the shapes that
+# went wrong.
+fn _lay_ref() { return _lay_words(4); }
+
+fn _test_image_field_layout() {
+    test_group("image_field_layout");
+    var img = _lay_words(6);
+    var i = 0;
+    # A typed local declared after a closed block is the other.
+    if (img != 0) { var inner = 7; i = inner; }
+    var im: Image = img;
+    assert_eq(im.id, 1001, "Image.id");
+    assert_eq(im.reference, 1002, "Image.reference");
+    assert_eq(im.size_bytes, 1003, "Image.size_bytes");
+    assert_eq(im.layers, 1004, "Image.layers");
+    assert_eq(im.created_at, 1005, "Image.created_at");
+    assert_eq(im.manifest_digest, 1006, "Image.manifest_digest");
+    assert_eq(_img_id(img), 1001, "_img_id");
+    assert_eq(_image_reference(img), 1002, "_image_reference");
+    assert_eq(_img_layers(img), 1004, "_img_layers");
+    assert_eq(_img_manifest_digest(img), 1006, "_img_manifest_digest");
+    _img_set_manifest_digest(img, 2006);
+    assert_eq(load64(img + 40), 2006, "_img_set_manifest_digest");
+    assert_eq(load64(img + 32), 1005, "and nothing beside it");
+
+    var ref: ImageRef = _lay_ref();
+    assert_eq(ref.registry, 1001, "ImageRef.registry");
+    assert_eq(ref.repository, 1002, "ImageRef.repository");
+    assert_eq(ref.tag, 1003, "ImageRef.tag");
+    assert_eq(ref.digest, 1004, "ImageRef.digest");
+
+    var layer = _lay_words(3);
+    var ll: Layer = layer;
+    assert_eq(ll.digest, 1001, "Layer.digest");
+    assert_eq(ll.size_bytes, 1002, "Layer.size_bytes");
+    assert_eq(ll.media_type, 1003, "Layer.media_type");
+    assert_eq(_layer_digest(layer), 1001, "_layer_digest");
+    return i - 7;
+}

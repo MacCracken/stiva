@@ -5,26 +5,26 @@
 
 ## Version
 
-**3.2.0** — the Rust → Cyrius port is **COMPLETE**. 18622 lines of Rust preserved at
+**3.2.1** — the Rust → Cyrius port is **COMPLETE**. 18622 lines of Rust preserved at
 `rust-old/` as the frozen parity oracle (do not edit).
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.18` (in `cyrius.cyml [package].cyrius`)
+- **Cyrius pin**: `6.7.24` (in `cyrius.cyml [package].cyrius`)
 
 ## Source
 
 - Rust oracle: 18622 lines at `rust-old/` (frozen).
-- Cyrius: **24,180 lines** across `src/*.cyr` — **27 domain modules** listed in
+- Cyrius: **25,301 lines** across `src/*.cyr` — **27 domain modules** listed in
   `cyrius.cyml [lib].modules`, plus `src/lib.cyr` (aggregation header) and `src/main.cyr`
   (entry + CLI). `cyrius distlib` folds the 27 into `dist/stiva.cyr`.
 - CLI: **36 registered verbs, 33 live**. `checkpoint` and `restore` print "not wired yet" —
-  they need CRIU (roadmap v3.4.1). `restart` cannot succeed yet (v3.2.1).
+  they need CRIU (roadmap v3.4.1). `restart` cannot succeed yet (v3.2.2).
 
 ## Tests
 
-**2892** assertions across 6 `tests/*.tcyr` files — stiva 667 · runpath 902 · registry 444 ·
-store 387 · mgmt 354 · convert 138 — plus **164** CLI smoke assertions
+**3518** assertions across 6 `tests/*.tcyr` files — stiva 761 · runpath 1151 · registry 486 ·
+store 515 · mgmt 467 · convert 138 — plus **256** CLI smoke assertions
 (`./scripts/cli-smoke.sh`, which covers `src/main.cyr`; the `.tcyr` files cannot include it)
 **21** fuzz targets (`tests/stiva.fcyr`) and **16** benchmarks.
 
@@ -39,26 +39,26 @@ named). Git-pinned AGNOS bundles, in declaration order:
 
 | Dep | Pin | Dep | Pin |
 |---|---|---|---|
-| sigil | 3.13.15 | kavach | 3.14.5 |
-| sakshi | 2.5.10 | samay | 1.5.1 |
-| libro | 2.11.3 | ai-hwaccel | 2.5.6 |
-| majra | 2.13.0 | cmdit | 1.5.0 |
-| bote-core | 3.8.15 | nein | 1.9.1 |
+| sigil | 3.14.9 | kavach | 3.14.10 |
+| sakshi | 2.7.1 | samay | 1.5.2 |
+| libro | 2.15.0 | ai-hwaccel | 2.5.7 |
+| majra | 2.13.1 | cmdit | 1.5.3 |
+| bote-core | 3.9.0 | nein | 1.9.4 |
 
 `sigil` is declared **first** and deliberately — it claims the name before libro's transitive
 thin sub-bundle selection, which would otherwise collide with the full bundle and break the
 build outright. `bote-core` is named for its module for the same reason: nein declares that name
-itself, at an older tag. Each tag is that dep's newest, and each is built on a `cyrius` pin ≤ 6.7.18.
-`sigil` and `sakshi` compile from the toolchain snapshot's folds, which at 6.7.18 are the same bytes
-as the tags above.
+itself. Each tag is the newest that builds with cyrius 6.7.24, but for two: ai-hwaccel is held at 2.5.7 (see
+the roadmap's upstream section), and sigil is at the version the toolchain folds, because `sigil` and `sakshi`
+compile from the toolchain snapshot's folds, which at 6.7.24 are the same bytes as the tags above.
 
 ## Consumers
 
 daimon (container management), sutra (fleet deployment).
 
-⚠ Both are **cyrius-built**, and a cyrius-built payload currently reads **no environment**
-inside a stiva container: `getenv` reads `/proc/self/environ` and nothing mounts `/proc` on the
-`run -d` path. Tracked on the agnos roadmap and as roadmap v3.2.2.
+⚠ Both are **cyrius-built**. A payload built with cyrius 6.7.21 or later reads its environment in any
+container. One built with an earlier cyrius reads it from `/proc`, which the process backend does not
+mount.
 
 ## Next
 
@@ -67,5 +67,5 @@ mounts, user and secrets. Its **Recording a block** convention says what it
 takes to call anything blocked in this tree.
 
 ⛔ The largest open security gap: every container runs as root, an image's `User` included (roadmap
-v3.2.2). `run -d` and the process backend also hold every capability, in a user namespace. See
-SECURITY.md.
+v3.2.3). `exec` also has no seccomp filter and holds every capability in the container's user
+namespace. See SECURITY.md.

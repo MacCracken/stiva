@@ -4,7 +4,7 @@ Stiva provides a `stiva` binary. Every command below is **registered** (visible 
 `--help`); **33 of 36 work end-to-end today**. The **Status** column marks each:
 
 - **Live** — works end-to-end today.
-- **Broken** — `restart`, which cannot succeed from the CLI (roadmap v3.2.1).
+- **Broken** — `restart`, which cannot succeed from the CLI (roadmap v3.2.2).
 - **v3.4 (planned)** — registered but prints a clear "not yet wired" message. Only `checkpoint` and
   `restore` are in this state: they need CRIU, which is not ported (roadmap v3.4.1).
 
@@ -24,7 +24,7 @@ So `alpine` means the Hub's image when you have it, and a local build of that na
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--root <PATH>` | `/var/lib/stiva` | Root directory for container **and image** data (the image store — `blobs/sha256/`, `index.json`, `oci-layout` — lives under it). Resolution order: `--root` > `$STIVA_ROOT` > the default |
+| `--root <PATH>` | `/var/lib/stiva` | Root directory for container **and image** data (the image store — `blobs/sha256/`, `index.json`, `oci-layout` — lives under it). Resolution order: `--root` > `$STIVA_ROOT` > the default. It may be relative, and it may go through a symlink. The OCI backend needs the absolute path of a container's rootfs under it, in UTF-8, of at most 4082 bytes, and through directories you may search. Where there is none, `run` and `run -d` fail with exit 1 and start nothing, and `run` with `--backend process` still works |
 
 ## Commands
 
@@ -44,23 +44,23 @@ So `alpine` means the Hub's image when you have it, and a local build of that na
 
 | Command | Status | Description |
 |---------|--------|-------------|
-| `stiva run [--name N] [--backend B] [-w DIR] <IMAGE> [CMD...]` | **Live** | Run a container (synchronous, one-shot). Flags come before the image, because everything after it goes to the payload. With no `CMD` it runs what the image says. A `CMD` replaces the image's `Cmd`, not its `Entrypoint`. A bare program name is found on the container's `PATH` inside the image, and the payload gets the image's `Env` and `WorkingDir`. The image's `User` is not applied yet (roadmap v3.2.2) |
+| `stiva run [--name N] [--backend B] [-w DIR] <IMAGE> [CMD...]` | **Live** | Run a container (synchronous, one-shot). Flags come before the image, because everything after it goes to the payload. With no `CMD` it runs what the image says. A `CMD` replaces the image's `Cmd`, not its `Entrypoint`. A bare program name is found on the container's `PATH` inside the image, and the payload gets the image's `Env` and `WorkingDir`. The image's `User` is not applied yet (roadmap v3.2.3) |
 | `stiva ps [-a]` | **Live** | List **running** containers; `-a`/`--all` includes stopped ones |
-| `stiva stop <ID>` | **Live** | Stop a container (SIGTERM → SIGKILL) |
+| `stiva stop <ID>` | **Live** | Stop a container: SIGTERM, then SIGKILL after 10 s. On the OCI backend the payload is pid 1 of its own PID namespace, so the kernel drops a SIGTERM it has no handler for, and a payload without one takes the whole 10 s |
 | `stiva rm <ID>` | **Live** | Remove a stopped container |
-| `stiva pause <ID>` | **Live** | Pause via cgroups v2 freezer. Refuses a container that shares its cgroup, because everything in it would freeze, and stiva creates no per-container cgroup yet (roadmap v3.2.1) |
+| `stiva pause <ID>` | **Live** | Pause via cgroups v2 freezer. Refuses a container that shares its cgroup, because everything in it would freeze. stiva creates no per-container cgroup yet (roadmap v3.2.2), so that is most of them. runc gives a `run -d` container one where the user's cgroup is delegated, as under `systemd-run --user --scope`, and that container can be paused |
 | `stiva unpause <ID>` | **Live** | Unpause a paused container |
-| `stiva inspect <ID>` | **Live** | Inspect a **container** (JSON output). Images are not inspectable — the lookup is container-only; use `stiva images` for the store index |
-| `stiva stats <ID>` | **Live** | Show CPU/memory/PID stats from the container's cgroup, which it shares with whatever started it (roadmap v3.2.1) |
+| `stiva inspect <ID>` | **Live** | Inspect a container, or an image when no container has that name or id (JSON output) |
+| `stiva stats <ID>` | **Live** | Show CPU/memory/PID stats from the container's cgroup. It shares that with whatever started it (roadmap v3.2.2), so the numbers are for all of it, unless runc could give the container its own (see `pause`) |
 | `stiva logs <ID> [-n LINES] [-f] [--scan]` | **Live** | Show last N lines, or `-f` to follow, which returns once the log has been **quiet for 2 s** (`_CLI_FOLLOW_QUIET_MS`) — **not** when the container stops, so a `run -d` container that pauses output for longer ends the follow (polls the log file; the lifecycle bus is process-local). `--scan` runs the output through kavach's externalization gate first; it cannot be combined with `-f` |
 | `stiva export <ID> <OUTPUT.tar>` | **Live** | Export container rootfs as tar archive (two positionals; there is no `-o`) |
-| `stiva wait <ID>` | **Live** | Wait for a container to exit, print its exit code and exit with it. A detached container's code is known only to what reaped it, so `wait` says none was recorded and exits 1 (roadmap v3.2.1) |
-| `stiva run -d <IMAGE> [CMD...]` | **Live** | Detached run over kavach 3.9.0 `sandbox_spawn`. Returns the container id immediately; state survives into other stiva processes, and `stop` signals the recorded pid when the in-memory handle is gone. A payload gets no `PATH`, so give an absolute command. |
+| `stiva wait <ID>` | **Live** | Wait for a container to exit, print its exit code and exit with it. A detached container's code is known only to what reaped it, so unless it ended while `run -d` was still there `wait` says none was recorded and exits 1 (roadmap v3.2.2) |
+| `stiva run -d <IMAGE> [CMD...]` | **Live** | Detached run over kavach's `sandbox_spawn`, on the same backend a foreground `run` takes. Prints the container id and exits 0 once the payload is running, and also when the payload could not start or has already ended: ask `wait` for its code. It fails if the payload has not started within 30 s. State survives into other stiva processes, and `stop` signals the payload's recorded pid when the in-memory handle is gone |
 | `stiva exec [-e K=V]... [-w DIR] <CONTAINER> <CMD> [ARGS...]` | **Live** | Run a command inside a running container via `nsenter`. stdout and stderr stay separate, and the command's exit code becomes stiva's. Non-interactive only — `-i`/`-t` are not offered |
 | `stiva top <ID>` | **Live** | List processes inside a running container (`/proc` walk over the descendants of the container PID) |
 | `stiva cp <SRC> <DST>` | **Live** | Copy files host↔container. Exactly one side is `<container>:<path>`; both or neither is refused rather than guessed |
 | `stiva kill <ID> [-s SIGNAL]` | **Live** | Send a signal (number, 1–64, default 15 = SIGTERM). Requires a running container |
-| `stiva restart <ID>` | ⛔ **Broken** | Cannot succeed: a running container is refused as "not stopped", and a stopped one has "no runtime spec", which exists only in the process that created it (roadmap v3.2.1) |
+| `stiva restart <ID>` | ⛔ **Broken** | Cannot succeed: a running container is refused as "not stopped", and a stopped one has "no runtime spec", which exists only in the process that created it (roadmap v3.2.2) |
 | `stiva rename <ID> <NAME>` | **Live** | Rename a container |
 
 ### Operations
@@ -68,7 +68,7 @@ So `alpine` means the Hub's image when you have it, and a local build of that na
 | Command | Status | Description |
 |---------|--------|-------------|
 | `stiva prune` | **Live** | Remove stopped containers and unused images |
-| `stiva gc` | **Live** | Garbage-collect unreferenced image blobs |
+| `stiva gc` | **Live** | Garbage-collect unreferenced image blobs. Fails with exit 1, having removed nothing, while another stiva is adding an image to the same store. See [Several at once](#several-at-once) |
 | `stiva info` | **Live** | Show system information and security score |
 | `stiva convert <FILE> -f dockerfile [-o OUT]` | **Live** | Convert a Dockerfile to a `Stivafile` |
 | `stiva convert <FILE> -f compose ...` | **Live** | Convert docker-compose YAML to a compose TOML (documented YAML subset — see below) |
@@ -88,7 +88,7 @@ So `alpine` means the Hub's image when you have it, and a local build of that na
 | `--name <NAME>` | Container name |
 | `--backend <NAME>` | Sandbox backend override (`process`, `oci`, `noop`, …) |
 | `-w, --workdir <DIR>` | Working directory for the payload |
-| `-d, --detach` | Run detached over kavach `sandbox_spawn`; prints the container id and returns |
+| `-d, --detach` | Run detached over kavach `sandbox_spawn`; prints the container id and returns once the payload is running, could not start or has ended. `wait` has the code of one that did not start or ended |
 
 **Arguments.** Two or more words after the image are the payload's argv, and each reaches it as one
 argument, so `stiva run IMG -- /bin/sh -c 'echo one; echo two'` runs as written. One word is a command
@@ -98,7 +98,7 @@ also refuses a newline, and a program path may not hold a space or a tab.
 
 > These four are the **complete** set `src/main.cyr` registers for `run`. Port mapping
 > (`-p`), env (`-e`), volumes (`-v`) and secrets are **not** wired, and passing them is a
-> usage error. All are roadmap v3.2.2, and the port mapping needs v3.3.1 as well.
+> usage error. All are roadmap v3.2.3, and the port mapping needs v3.3.1 as well.
 
 ## `stiva exec` Flags
 
@@ -107,11 +107,10 @@ also refuses a newline, and a program path may not hold a space or a tab.
 | `-e, --env <K=V>` | — | Environment variable, **repeatable**. A bare `NAME` is a usage error |
 | `-w, --workdir <DIR>` | the container's cwd | Working directory inside the container |
 
-> **Rootless containers work, with a caveat.** When the container owns its own user namespace,
-> `exec` enters the **mount** and **user** namespaces (plus the container's root) but not the
-> network, UTS or IPC ones — joining those needs `CAP_SYS_ADMIN` in the owning user namespace,
-> which is exactly what an unprivileged exec cannot have. A command that inspects the container's
-> network from inside `exec` therefore sees the host's. Privileged containers get the full set.
+> **`exec` joins every namespace the container has of its own**: on the OCI backend user, mount, PID,
+> network, UTS and IPC, and on the process backend user, mount and network. Through 3.2.0 a rootless
+> `exec` stayed on the host's network. ⛔ The command holds every capability in the container's user
+> namespace and has no seccomp filter (roadmap v3.2.3).
 >
 > **`exec -it` is not offered.** There is no pty helper in the dependency tree at all, so the
 > interactive half has no substrate — it is not merely waiting on the async work.
@@ -280,8 +279,8 @@ program it replaces. `[config].workdir` beats a `workdir` step, which beats the 
 ## Examples
 
 ```bash
-# Run a container (foreground, one-shot). The image's entrypoint is not used, so give a command.
-stiva run --name web docker.io/library/nginx:latest /usr/sbin/nginx -v
+# Run a container (foreground, one-shot). The words after the image replace its Cmd, not its Entrypoint.
+stiva run --name web docker.io/library/nginx:latest nginx -v
 
 # Pick the sandbox backend explicitly and set a working directory
 stiva run --backend oci local/myapp:latest /bin/echo hi
@@ -354,7 +353,7 @@ var. `RUST_LOG` was a Rust-era leftover and is not read.
 Each lifecycle change a stiva process makes publishes an event to the in-process majra hub **and**
 appends it to `{root}/events.jsonl`. `stiva events` reads that file. ⚠ The record is incomplete: a
 foreground run emits `created` and `started` only, with `started` after the payload exits, and a
-`run -d` container that exits by itself emits nothing (roadmap v3.2.1).
+`run -d` container that exits by itself once `run -d` has returned emits nothing (roadmap v3.2.2).
 
 The file is what makes the verb work at all. The hub is a `pubsub_new()` owned by one
 `ContainerManager` and is never persisted, and every CLI invocation is a separate process building
@@ -414,7 +413,22 @@ skip it entirely; `stiva events` then reports that no events are recorded.
 | 0 | Success |
 | 1 | Error (message printed to stderr) |
 | 2 | Usage error |
-| N | Container exit code, for `stiva run`, `stiva exec` and `stiva wait`. A payload that could not be started usually shows as 126 or 127 |
+| N | Container exit code, for `stiva run`, `stiva exec` and `stiva wait`. A payload that could not be started has a code of its own, which `run -d` leaves to `wait`: 127 on the process backend, and the runtime's on the OCI one (under runc 1 for a program that is missing or not executable, 255 for one the kernel cannot run). `exec` gives 126 for a program that is not executable and 127 otherwise |
+
+## Several at once
+
+Every `stiva` is a process of its own, and any number of them can use one data root. They take
+`flock` locks on empty files in it, which stay there: `.index.lock` while `index.json` is changed,
+`.store.lock`, shared, while an image is being added (`pull`, `build`, `import`, `load`, `tag`), and
+`layers/<digest>.lock` while a layer is unpacked, so the first runs of an image wait for one of them to
+unpack it.
+
+A blob that is stored before the index names it looks like garbage. While an image is being added, `gc`
+therefore fails with exit 1 and removes nothing, and `rmi` and `prune` take the image out of the index and
+leave its blobs to the next `gc`.
+
+A filesystem that refuses the lock, as NFS without a lock service does, gets no such protection. Nor does
+a 3.2.0 or older stiva at the same store, which takes none of these.
 
 ## Container filesystem
 
@@ -424,8 +438,9 @@ exiting 0.
 
 Backend notes: with `runc`/`crun` installed the OCI backend is selected and the container runs
 rootless (user namespace + uid/gid mappings, `/proc` and a `/dev` tmpfs mounted, argv exec'd
-directly rather than through `/bin/sh`). Without one, the process backend enters the rootfs via
-`unshare(CLONE_NEWUSER|CLONE_NEWNS)` + `chroot`.
+directly rather than through `/bin/sh`), foreground and detached alike. Without one, the process
+backend enters the rootfs with `pivot_root` in a user and a mount namespace, gives it a `/dev` and no
+`/proc`, and leaves it on the host's PID namespace.
 
 **Decompression-bomb ceiling:** a layer blob is refused when its uncompressed size exceeds
 **1000× the compressed length, or 2 GiB, the most one allocation can hold** (`_stor_decomp_limit`).

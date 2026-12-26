@@ -12,9 +12,9 @@ symbol, not as a reason to wait.
 
 | Release | Theme |
 |---|---|
-| [Upstream](#upstream-work-that-stiva-needs) | Asks of kavach, sandhi, sakshi and sankoch |
-| [v3.2.1](#v321--containers-you-can-manage) | Lifecycle: ps, stop, restart, wait, per-container cgroups |
-| [v3.2.2](#v322--configuring-a-container) | Mounts, user, secrets, the `run` flags |
+| [Upstream](#upstream-work-that-stiva-needs) | Asks of kavach, sakshi and ai-hwaccel |
+| [v3.2.2](#v322--containers-you-can-manage) | Lifecycle: ps, stop, restart, wait, per-container cgroups |
+| [v3.2.3](#v323--configuring-a-container) | Mounts, user, secrets, the `run` flags |
 | [v3.3.0](#v330--registries-and-the-store) | Private registries, parallel pulls, store integrity |
 | [v3.3.1](#v331--networking) | A container gets a network |
 | [v3.3.2](#v332--orchestration) | ansamblu, health, fleet, daimon, multi-stage builds |
@@ -25,32 +25,26 @@ symbol, not as a reason to wait.
 
 ---
 
-## Where stiva is — v3.2.0
+## Where stiva is — v3.2.1
 
 A working single-node OCI runtime in Cyrius, ported from the frozen Rust oracle at `rust-old/`.
 
 | | |
 |---|---|
-| CLI | **33 of 36 verbs live**: `checkpoint` and `restore` are unwired (v3.4.1), and `restart` cannot succeed (v3.2.1) |
+| CLI | **33 of 36 verbs live**: `checkpoint` and `restore` are unwired (v3.4.1), and `restart` cannot succeed (v3.2.2) |
 | Image | pull · push · build · import · export · save · load · tag · rmi · gc · prune, over a valid OCI image layout |
 | Container | run · run -d · exec · diff · ps · stop · kill · rename · logs · logs -f · events · wait · top · cp · inspect |
 | Deps and counts | [`state.md`](state.md) lists both, and CI checks the dep list against the manifest. Not restated here. |
 
 **What constrains everything below:**
 
-- **The cycc struct-id 20/21 ↔ SIMD-sentinel miscompile was last verified live at 6.4.78 and has
-  not been re-verified at any later pin, so assume live.** A typed `var x: T = p; x.field` can
-  silently read garbage, per function and per compilation unit. The raw-offset accessors are
-  deliberate. Retiring them needs an assertion that fails on a silent wrong value rather than only
-  on a segfault. Write-up:
-  [`docs/architecture/001-cycc-struct-id-miscompile.md`](../architecture/001-cycc-struct-id-miscompile.md).
 - **Only x86_64 is built and tested in CI.** aarch64 builds and its suite is run by hand under
   qemu; see v3.5.0.
-- **Every container runs as root, an image's `User` included** (v3.2.2). This is the largest security
-  gap in stiva. The OCI backend bounds a payload to 12 capabilities and masks `/proc`, but `run -d`
-  and the process backend hold every capability in a user namespace, on the host's PID namespace,
-  and `exec` has NO_NEW_PRIVS and no filter (v3.2.2).
-- **Three `RuntimeSpec` fields are still write-only.** `mounts` and `user` are v3.2.2 and
+- **Every container runs as root, an image's `User` included** (v3.2.3). This is the largest security
+  gap in stiva. Both backends bound a payload to 12 capabilities, but the process backend leaves it on
+  the host's PID namespace, and `exec` holds every capability in the container's user namespace, with
+  NO_NEW_PRIVS and no filter (v3.2.3).
+- **Three `RuntimeSpec` fields are still write-only.** `mounts` and `user` are v3.2.3 and
   `namespaces` is v3.4.1. `env` and `workdir` were the other two, and each needed a kavach change
   first because the setter stiva wanted was decorative: a green call to a setter nothing reads is
   indistinguishable from a fix. **When you add a field to a spec struct, grep for a reader on both
@@ -66,37 +60,36 @@ depend on them say what to do in the meantime.
 
 ### kavach
 
-- **`process.user`, for v3.2.2.** `oci_generate_spec` writes none, and a rootless spec maps one id to
+- **`process.user`, for v3.2.3.** `oci_generate_spec` writes none, and a rootless spec maps one id to
   container root, so an image's `User` has nowhere to go. It needs a setter that reaches the payload
   on the OCI and process paths.
 - **What the externalization gate can redact.** A foreground `run` warns and redacts (`_rt_warn_policy`),
   and redaction is `secrets_redact_n`'s patterns alone. `pii_financial` is rated CRITICAL and not
   redacted, so a card number or IBAN prints with a warning. Slack tokens and `password=` are not
   detected at all. `code_scan` matches `/bin/sh` as a substring, so `/bin/show` warns too.
+- **`/dev` for uid 0 in a user namespace that maps one id.** kavach builds a rootfs's `/dev` since
+  3.14.8 and mounts its devpts with `gid=5` when it runs as uid 0. Where gid 5 is not mapped the mount
+  fails, and a payload on the process backend exits 113 (`SPAWN_EXIT_DEV`) if its image has a `/dev`.
+  `unshare -Ur -m stiva run --backend process …` ran in 3.2.0. It works with `--map-auto
+  --map-root-user`, and on the OCI backend. The `gid=5` has to go by whether the id is mapped.
 - **`SPAWN_MAX_FD`.** Its fd sweep stops at 1024. stiva marks every descriptor close-on-exec before
   it reaches kavach (`_stor_cloexec_fds`), so this is defence in depth and not a live hole.
-- **Landlock is never applied** to a sandbox, on any path. Either apply it or remove it from what
-  kavach advertises.
-
-### sandhi
-
-- **`_sandhi_dl_drain_headers_a` has no deadline.** stiva bounds the socket with `_reg_set_bounds`,
-  so a silent server fails after one I/O timeout, but a server that trickles one header byte per
-  interval keeps it alive indefinitely.
 
 ### sakshi
 
-- **An opt-out for TSC calibration.** It costs about 10 ms in every process that logs, so in every
-  `stiva` command. Measure again at the next pin, because it dominates the fast verbs.
+- **An opt-out for TSC calibration.** It costs about 10 ms in every process that logs, so in `ps`,
+  `inspect`, `logs` and `run`, against 0.4 ms for all of `stiva --version`. Measured at sakshi 2.7.1;
+  measure again at the next pin.
 
-### sankoch
+### ai-hwaccel
 
-- **A public output cap on one-shot `gzip_decompress`.** It keeps a 16 MiB ceiling, and stiva lifts
-  it through the private `_deflate_dec_set_out_max`. A public setter retires that reach.
+- **A name of its own for `_hex_digit`.** 2.6.0 adds one that reads a hex digit, and patra, which
+  stiva also builds, has one that writes a hex digit. A build with both binds one definition for every
+  call, so one of the two breaks. stiva stays on 2.5.7 until it is renamed.
 
 ---
 
-## v3.2.1 — containers you can manage
+## v3.2.2 — containers you can manage
 
 - **Foreground containers are visible.** While a foreground `stiva run` executes, its record says
   `Created` with no pid, so `ps` omits it, and `stop` from another terminal reports success and
@@ -104,21 +97,24 @@ depend on them say what to do in the meantime.
 - **Streaming output.** Foreground output sits in a 1 MiB buffer until the payload exits. Stream it,
   and report truncation in `exec`'s exit status instead of a silent cut.
 - **`restart` and `start` from a new process.** Both need the runtime spec, which lives only in the
-  process that created the container. Persist it.
+  process that created the container. Persist it. As root they also have to mount the overlay again
+  after a reboot, and until they do `cp` and `export` refuse such a container.
 - **Exit codes across processes.** `wait` now follows a detached container's pid, but its exit code
-  is only known to whatever reaps it, so `wait` says none was recorded. Needs a small supervisor, or
-  a pipe held by the container's parent.
+  is only known to whatever reaps it, so `wait` says none was recorded unless the container ended
+  while `run -d` was still there. Needs a small supervisor, or a pipe held by the container's parent.
+  The same supervisor would end slirp4netns with its container: now `stop`, `rm` or `prune` does.
 - **Per-container cgroups.** stiva creates none, so a payload shares the cgroup of whatever started
   it. `pause` and `update` refuse rather than freeze or limit the operator's session
-  (`_rt_cgroup_is_exclusive`), which today means they refuse nearly every container, and `stats`
-  reports the shared cgroup's counters.
+  (`_rt_cgroup_is_exclusive`), and `stats` reports the shared cgroup's counters. runc makes one for a
+  `run -d` container where the user's cgroup is delegated (`systemd-run --user --scope`), and `pause` and
+  `stats` work on that. A login shell's is not delegated, and the process backend makes none.
 - **Unique names.** Two containers can hold one name, and every by-name verb takes the first.
 - **Cron runs detached.** `cron check` runs each job in the foreground, so a long job delays the
   next, and nothing reaps or records them.
 - **Timestamps.** `inspect`'s `created_at` is uptime in milliseconds, not an epoch.
 - **Events are complete.** A foreground run emits `created` and `started` only, with `started` after
-  the payload exits, and a `run -d` container that exits by itself emits nothing. `logs -f` should
-  also stop on container state, not on quiet.
+  the payload exits, and a `run -d` container that exits by itself once `run -d` has returned emits
+  nothing. `logs -f` should also stop on container state, not on quiet.
 - **Foreground logs are framed**, so `logs -n 2` shows the trailer rather than the last two lines.
 - **Kavach error detail** (was v3.1.0 item 7). All three accessors already exist:
   `backend_result_is_diagnostic`, `spawn_exit_name` and `sandbox_exec_last_scan_result`, and stiva
@@ -127,7 +123,7 @@ depend on them say what to do in the meantime.
   return-0 arms, which is the live `run -d` path.
 - **`--image-path`** is accepted and ignored. Wire it or remove it.
 
-## v3.2.2 — configuring a container
+## v3.2.3 — configuring a container
 
 ### The `run` flags
 
@@ -141,9 +137,8 @@ end-to-end test against what the payload observes.
 `mounts` is write-only, the same shape as `env`. `standard_mounts()` builds `/proc` and `/dev`
 entries that never reach a mount.
 
-⚠ This is why **AGNOS-native payloads still see no environment**: cyrius's `getenv` reads
-`/proc/self/environ`, and `run -d` mounts no `/proc`. glibc and busybox payloads are fine. daimon
-and sutra are not. Tracked on the agnos roadmap, and the alternative fix is cyrius-side; see v3.5.1.
+The OCI backend mounts a `/proc` and a `/dev` of its own, and the process backend a `/dev` and no
+`/proc`. A payload built with cyrius 6.7.21 or later reads its environment without one.
 
 ### Wire `RuntimeSpec.user`
 
@@ -191,15 +186,13 @@ container's profile.
   was a dependency defect: the first concurrent TLS handshake in a cold process failed
   deterministically, from ~35 unguarded lazy-init flags in sigil. sigil 3.13.6 builds those tables
   under `_sigil_once_*`. That is from reading the code, and **the cold 9-way pull has not been re-run
-  at this pin**. Re-run it first, and keep a main-thread TLS warm-up covering every handshake shape
+  since**. Re-run it first, and keep a main-thread TLS warm-up covering every handshake shape
   the pull touches (including `auth.docker.io`) unless it goes 9/9 without one. Then a mutex on the
   token cache and a fixed 4-worker pool with layer order taken from the descriptor list.
-  ⛔ Do not move `var ld: Descriptor = vec_get(descs, i)` into a worker fn: that is the struct-id
-  20/21 shape.
 - **Blob integrity on read.** Digests are checked on download and by an explicit verify, not when a
   blob is read back. `save` passed a flipped byte straight into an archive.
-- **`layers/` is never collected.** `gc` sweeps blobs. Unpacked layer directories stay until the
-  store is deleted.
+- **`layers/` is never collected.** `gc` sweeps blobs. Unpacked layer directories, and the empty
+  `.lock` and `.unpacked` beside each, stay until the store is deleted.
 - **Archives over 2 GiB.** `export`, `save` and the tar writer hold the whole archive in one
   allocation, and `alloc` returns 0 past `ALLOC_MAX`. Stream them. (Unpacking already fails cleanly.)
 - **xattrs and file capabilities** in layers. Dropped today, so a `cap_net_raw` binary loses it.
@@ -214,12 +207,14 @@ container gets a bridge, a veth or an address.
 - **Construct a `NetworkManager`** and attach containers to it.
 - **Move the veth into the netns.** `move_to_netns` and `configure_container_iface` have no caller.
 - **DNAT per container**, and a host-port conflict check.
-- **`-p`** (v3.2.2) reaches `connect_container`.
+- **`-p`** (v3.2.3) reaches `connect_container`.
 - **Persist the IP pools**, which live only in memory.
 - **The DNS registry** has no caller either. When it gets one, `unregister` needs an owner check, so
   a container that has gone cannot remove a name another has since taken.
-- **Verify the rootless helpers against real binaries.** pasta and slirp4netns are not installed in
-  CI, so stiva's tests see the argv pasta receives, not what it does with it.
+- **Test the rootless helpers against real binaries in CI.** pasta and slirp4netns are not installed
+  there, so stiva's tests see the argv pasta receives, not what it does with it. Run by hand at 3.2.1,
+  on Ubuntu 26.04, both gave a `run -d` container an interface and a way out. Port forwards were not
+  tried.
 
 ## v3.3.2 — orchestration
 
@@ -233,8 +228,12 @@ container gets a bridge, a veth or an address.
   order that `_fleet_candidates` puts first.
 - **Daimon registration.** `register_container`, `deregister_container` and `report_status` are not
   ported. sandhi is the HTTP client, so this is unstarted, not blocked.
-- **`run` steps and multi-stage builds.** `build_image` refuses both. A `run` step needs a sandbox
-  per step. bayan's section model is flat, so `[[stages]]` parse to an empty vec.
+- **`run` steps and multi-stage builds.** `build_image` refuses a `run` and a `from_stage` step. A `run`
+  step needs a sandbox per step. Stages are no longer blocked on the parser: `bayan_toml_v_parse`, in
+  bayan since 1.11.0, nests a `[[stages.steps]]` under its own `[[stages]]`. `parse_build_spec` still
+  reads through the flat `bayan_toml_parse`, so `[[stages]]` give an empty vec and are ignored. What is
+  left is to read them with the nesting one, build each stage by itself, and let `from_stage` copy out
+  of one.
 - **`convert`** drops `CMD` (as the oracle did), and an `ADD`, `ARG` or `SHELL` silently. Report what
   it drops, as compose conversion now does.
 
@@ -262,11 +261,13 @@ nowhere, but `SYS_IOCTL` is a per-arch constant in `lib/`, `sys_setsid` is in
 `/dev/ptmx` → `TIOCSPTLCK` → `TIOCGPTN` → `TIOCSCTTY`, raw mode via TCGETS/TCSETS, window size via
 TIOCGWINSZ. Then `-i`/`-t` on `_cli_exec` and swap the child's fds.
 
-⛔ Build the relay on `async_wait_fd`/`async_wait_rw`, **not** `async_relay_once`. The latter has no
-consumers or tests anywhere, and used as its own doc prescribes (two instances, reversed directions)
-it **deadlocks**: a blocking `sys_read` on an idle-but-open fd stalls the single-threaded reactor.
-Both fds must be `O_NONBLOCK`, the first call returns raw `-EAGAIN`, and after child exit the master
-yields `-EIO` forever rather than EOF, so retire the loop explicitly.
+⛔ Build the relay on `async_wait_fd`/`async_wait_rw`, **not** `async_relay_once`. cyrius tests that
+one now, and it no longer parks a task it does not resume, but it is not cooperative. It waits for no
+fd before it reads, so two of them with the directions reversed, as its own doc has them, stall the
+single-threaded reactor on whichever source is blocking and idle, and a terminal whose write side is
+full holds the thread until the peer reads. Both fds must be `O_NONBLOCK`, a read with nothing waiting
+returns raw `-EAGAIN`, and after child exit the master yields `-EIO` forever rather than EOF, so retire
+the loop explicitly.
 
 ### v3.4.1 — CRIU `checkpoint` / `restore`
 
@@ -274,11 +275,12 @@ yields `-EIO` forever rather than EOF, so retire the loop explicitly.
 `clone(CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNS|SIGCHLD)` is one syscall whose constants are in the
 tree. Reproduced unprivileged, container init running as pid 1, by two independent reviewers.
 
-⚠ Only `run -d` lacks a pid namespace. The foreground path selects the OCI backend whenever runc is
-present, and kavach's spec emitter always includes one.
+⚠ Only the process backend lacks a pid namespace. `run` and `run -d` select the OCI backend whenever
+runc is present, and kavach's spec emitter always includes one.
 
-In order: (1) fork+clone in stiva's own spawn path, or wire `namespaces` (write-only); (2) assert the
-container's pid namespace differs from ours, the shape `_rt_userns_differs` uses; (3) port
+In order: (1) refuse a container that has none, or give the process backend one by fork+clone in
+stiva's own spawn path or by wiring `namespaces` (write-only); (2) assert the container's pid
+namespace differs from ours, which is `_rt_ns_differs(pid, "pid")`; (3) port
 `checkpoint` / `pre_dump` / `restore` / `restore_lazy`. `container_manager_restore` must set
 `start_ticks` from the new pid, or `container_fixup_after_restart` demotes the restored container to
 STOPPED on the next load.
@@ -288,14 +290,17 @@ of step 3.
 
 ### v3.4.2 — device and accelerator passthrough
 
-**Not blocked on kavach or cyrius.** `SandboxPolicy` has no device field and `cgroup_setup` writes no
-devices controller, and neither matters:
+⚠ **To be costed again.** This was planned over `run -d` on the process backend with no `/dev` of its
+own. `run -d` now goes through `oci_generate_spec` where runc is present, and the process backend
+mounts kavach's own `/dev`, so on both paths the devices a payload sees are kavach's choice.
+`SandboxPolicy` has no device field. Establish first whether a node bound below the rootfs outside
+`/dev` reaches the payload on each path, or whether this is a kavach setter.
 
-- `stiva run -d` never reaches `oci_generate_spec`, the only place `/dev` is masked.
+What holds:
+
 - **cgroup v2 has no devices controller by design.** Device access is gated by an attached eBPF
   program, and an unattached cgroup is ALLOW.
-- Host-side `MS_BIND` is in the tree, and a chrooted child inherits mounts established before it
-  enters.
+- Host-side `MS_BIND` is in the tree.
 
 Work: `--device` / `--gpus` on `_cli_run`, validation and persistence, then bind the node into the
 merged rootfs before spawn. ai-hwaccel supplies the matcher and `_find_pci_addr`. It emits no device
@@ -305,8 +310,9 @@ path, major/minor, cgroup rule or driver mount, and should not be expected to.
 
 - ⛔ Do not key it on `_find_pci_addr`'s device index, which is an unsorted getdents ordinal.
 - Use `file_lock`, as `_cm_persist` does now.
-- ⚠ samay's `node_capacity_reserve` decrements CPU, memory and disk but not `accel_profiles`, has no
-  file I/O, and releases only on cancel, so a completed task never releases. Do not adopt it.
+- samay's scheduler reserves devices beside CPU, memory and disk, and releases them when a task
+  completes or is cancelled, but holds them in one process's memory. stiva is a new process per
+  command, so the ledger still needs a file.
 
 ### v3.4.3 — encrypted storage
 
@@ -342,21 +348,15 @@ Unblocked by the agnos 1.45.x ring-3 net/socket syscall surface (#45–#57, incl
 - Soak and weak-point sweep: connection floods, fuzzed input, resource exhaustion, including the
   kernel's 8-connection TCP and 8-listener UDP caps.
 
-⚠ **An AGNOS-native payload cannot read its environment in a stiva container today**, and that comes
-first. cyrius's `getenv` reads `/proc/self/environ` on the Linux target, `run -d` mounts no `/proc`,
-and the workloads above are all cyrius-built. Filed on the agnos roadmap. The two candidate fixes are
-**not** equivalent: cyrius preferring the stack `envp` fixes every consumer, and stiva wiring `mounts`
-fixes only stiva. A design call is owed before either is built.
-
-`epoll` is a portability trap here: its event struct is packed differently on x86_64 (data at +4,
-stride 12) and aarch64 (+8, stride 16), and the AGNOS wrappers take a different arity (3-arg vs
-Linux's 4-arg). `_exec_capture2` avoids it by sending stderr to a file rather than a second pipe.
+`epoll` is a portability trap here: the stdlib's `epoll_event_*` accessors cover the event struct's two
+Linux layouts, but the AGNOS wrappers take a different arity (`sys_epoll_ctl` is 3-arg there and 4-arg
+on Linux). `_exec_capture2` avoids it by sending stderr to a file rather than a second pipe.
 
 ### v3.5.2 — Windows containers
 
 A kavach backend for Windows process isolation. Separate because it is the only item needing a
 non-Linux isolation model end to end, and because `lib/syscalls_windows.cyr` stubs `sys_fork` /
-`sys_execve` / `sys_waitpid` to `-1`, so the capture primitives every backend relies on do not exist
+`sys_execve` / `sys_waitpid` to `-38` (ENOSYS), so the capture primitives every backend relies on do not exist
 there.
 
 ---
@@ -380,11 +380,6 @@ here so it can be argued with, not so it can be forgotten.
 - **Exec output is truncated at the first NUL byte.** `ContainerExecResult` holds cstrs, so binary
   output from `stiva exec` stops there. Fixing it means carrying explicit lengths through the result
   struct and every consumer. Text commands are unaffected.
-- **The event log's rotation is racy across processes.** `_cm_file_size` + `rotate_logs` run outside
-  `file_append_locked`'s flock, so two processes crossing the threshold together can discard a
-  retained generation. Closing it needs `file_append_locked` to expose its lock; a second lock here
-  would invert the acquisition order against the container-log path. The live append is flocked, so
-  no event is ever lost or interleaved, only an older rotated file.
 - **`index.json` cannot express a digest-pinned reference.** It carries the reference in the
   `org.opencontainers.image.ref.name` annotation, which has no digest field, so after a store reload
   two digest-pinned pulls of one repository read as unpinned. Making the annotation digest-aware is

@@ -85,7 +85,7 @@ fn _cli_puts_safe(s) {
 # greps for, and re-run the script rather than editing this alone.
 #[must_use]
 fn _stiva_version_str() {
-    return "3.2.0 — OCI container runtime (Cyrius port)";
+    return "3.2.1 — OCI container runtime (Cyrius port)";
 }
 
 # Register all 36 subcommands (order = the verb ids above; APPEND ONLY — inserting a verb
@@ -163,8 +163,8 @@ fn _cli_convert(h) {
     # rather than an error and the conversion would "succeed" with empty
     # output and exit 0. The oracle's fs::read_to_string surfaces EISDIR
     # (rust-old/src/main.rs:509) and exits before convert is reached.
-    # NOTE: is_dir takes a `Str`, not a cstr (lib/fs.cyr:229 calls str_data on
-    # it). Passing the bare cstr compiles and silently never matches.
+    # NOTE: is_dir takes a `Str`, not a cstr. Passing the bare cstr compiles and
+    # silently never matches.
     if (is_dir(str_new(input, strlen(input))) == 1) {
         stiva_err_print(STIVA_ERR_IO, _rt_cat2("not a regular file: ", input));
         return CMDIT_EXIT_RUN;
@@ -308,10 +308,9 @@ fn _cli_run(h, root) {
 
     var res = container_manager_wait(mgr, rc.id);      # cached ContainerExecResult*
     if (res != 0) {
-        var so = load64(res + 8);                      # ExecResult.stdout @8 (raw — cycc 20/21)
-        var se = load64(res + 16);                     # ExecResult.stderr @16
-        if (so != 0 && strlen(so) > 0) { _cli_puts(so); }
-        if (se != 0 && strlen(se) > 0) { sys_write(2, se, strlen(se)); }
+        var er: ContainerExecResult = res;
+        if (er.stdout != 0 && strlen(er.stdout) > 0) { _cli_puts(er.stdout); }
+        if (er.stderr != 0 && strlen(er.stderr) > 0) { sys_write(2, er.stderr, strlen(er.stderr)); }
     }
     return rc.exit_status;
 }
@@ -570,11 +569,11 @@ var _CLI_FOLLOW_QUIET_MS = 2000;
 #
 # Termination is QUIESCENCE-based, not container-state-based. That dates from when nothing could
 # outlive the process that started it. `run -d` does, and `wait` follows its pid, so state is now
-# the better signal and should replace this (roadmap v3.2.1).
+# the better signal and should replace this (roadmap v3.2.2).
 #
 # It polls the FILE rather than the lifecycle bus because the bus is a
-# per-ContainerManager in-process `pubsub_new()` (src/container.cyr:896), never
-# persisted, so a second process sees an empty one.
+# per-ContainerManager in-process `pubsub_new()`, never persisted, so a second process sees an
+# empty one.
 #
 # `--scan` is refused alongside `--follow`: the externalization gate scans a
 # COMPLETE output, and redacting a stream a chunk at a time could split a secret
@@ -689,7 +688,8 @@ fn _cli_logs(h, root) {
         if (eff == 0) { eff = ext_policy_default(); }
         var sres = scan_output(container_exec_result_new(0, out, "", 0, 0), eff);
         if (sres == 0) { return CMDIT_EXIT_RUN; }   # detail printed by scan_output
-        out = load64(sres + 8);                     # scanned.stdout, raw offset
+        var scanned: ContainerExecResult = sres;
+        out = scanned.stdout;
     }
     _cli_puts(out);
     return CMDIT_EXIT_OK;
@@ -782,14 +782,6 @@ fn _cli_events_read_from(path, off, buf) {
     return got;
 }
 
-# st_ino's offset in `struct stat`. The stdlib's Stat enum exposes MODE/NLINK/
-# UID/GID/SIZE but no INO slot; st_dev@0 + st_ino@8 happens to hold on all three
-# layouts the enum covers — x86_64 (syscalls_x86_64_linux.cyr:285-286),
-# asm-generic/aarch64 (syscalls_aarch64_linux.cyr:377-378), and Darwin stat64,
-# whose 4-byte st_dev + 2-byte st_mode + 2-byte st_nlink (STAT_MODE=4,
-# STAT_NLINK=6 there) also put st_ino at 8.
-var _CLI_STAT_INO = 8;
-
 # Stat the event log into the caller's buffer. Returns 1, or 0 when the file is
 # not there — which is a NORMAL momentary state while following, since
 # rotate_logs renames the live log and only the next append recreates it.
@@ -822,7 +814,7 @@ fn _cli_events_follow(path, off, ino0, since_ms, until_ms, printed, count) {
         sleep_ms(_CLI_FOLLOW_POLL_MS);
 
         if (_cli_events_stat(path, st) == 1) {
-            var now_ino = load64(st + _CLI_STAT_INO);
+            var now_ino = _stor_st_ino(st);
             var size = load64(st + STAT_SIZE);
             # A different inode means rotation replaced the file; a size below
             # our offset means it was truncated in place. Either way the bytes
@@ -890,7 +882,7 @@ fn _cli_events(h, root) {
         if (cmdit_get_bool(vh, f_follow) == 0) { return CMDIT_EXIT_OK; }
     } else {
         var size = load64(st + STAT_SIZE);
-        ino = load64(st + _CLI_STAT_INO);
+        ino = _stor_st_ino(st);
         # Read the tail when the log is bigger than the buffer, and drop the
         # partial first line that window starts in.
         var start_off = 0;
@@ -968,15 +960,15 @@ fn _cli_stats(h, root) {
         stiva_err_print(STIVA_ERR_RUNTIME, "no stats (not running, or cgroup unavailable)");
         return CMDIT_EXIT_RUN;
     }
-    # ContainerStats fields via raw offsets (memory_limit_bytes collides by NAME
-    # with RuntimeSpec's field — cycc field-offset collision; read by offset).
-    _cli_puts("Memory:       "); _cli_puts(_rt_int_to_cstr(load64(st + 0))); _cli_puts(" bytes\n");
-    _cli_puts("Memory limit: "); _cli_puts(_rt_int_to_cstr(load64(st + 8))); _cli_puts(" bytes (0 = unlimited)\n");
-    _cli_puts("CPU usage:    "); _cli_puts(_rt_int_to_cstr(load64(st + 16))); _cli_puts(" us\n");
+    var cs: ContainerStats = st;
+    _cli_puts("Memory:       "); _cli_puts(_rt_int_to_cstr(cs.memory_bytes)); _cli_puts(" bytes\n");
+    _cli_puts("Memory limit: "); _cli_puts(_rt_int_to_cstr(cs.memory_limit_bytes));
+    _cli_puts(" bytes (0 = unlimited)\n");
+    _cli_puts("CPU usage:    "); _cli_puts(_rt_int_to_cstr(cs.cpu_usage_us)); _cli_puts(" us\n");
     _cli_puts("PIDs:         ");
-    _cli_puts(_rt_int_to_cstr(load64(st + 24)));
+    _cli_puts(_rt_int_to_cstr(cs.pids_current));
     _cli_puts(" / ");
-    _cli_puts(_rt_int_to_cstr(load64(st + 32)));
+    _cli_puts(_rt_int_to_cstr(cs.pids_limit));
     _cli_puts("\n");
     return CMDIT_EXIT_OK;
 }
@@ -1680,6 +1672,10 @@ fn _cli_gc(h, root) {
     var store = image_store_new(root);
     if (store == 0) { stiva_err_print(STIVA_ERR_IO, root); return CMDIT_EXIT_RUN; }
     var removed = image_store_gc(store);
+    if (removed == 0 - 2) {
+        stiva_err_print(STIVA_ERR_IO, "another stiva is adding an image; nothing was collected");
+        return CMDIT_EXIT_RUN;
+    }
     if (removed < 0) {
         stiva_err_print(STIVA_ERR_IO, "index.json cannot be fully read; refusing to collect");
         return CMDIT_EXIT_RUN;
@@ -1721,7 +1717,9 @@ fn _cli_prune(h, root) {
             # Best-effort and unconditional, matching `container_manager_remove`:
             # a directory that is already gone is fine, and a failure to remove
             # must not abort the prune of the remaining containers.
-            _stor_remove_dir_all(_cm_container_dir(root, cc.id));
+            # The directory holds the only record of its network helper, so that ends first.
+            _cm_stop_rootless_net(root, cc.id);
+            _cm_remove_container_dir(root, cc.id);
             # And record it, for the same reason `rm` does: an audit built on
             # {root}/events.jsonl otherwise shows containers that were created
             # and started but never removed.
@@ -1765,7 +1763,6 @@ fn _cli_prune(h, root) {
 # Program entry: parse the global flags, then dispatch on the verb. Returns the exit code.
 fn main() {
     alloc_init();
-    kavach_init();               # register sandbox backends (idempotent; needed by the run path)
     sakshi_set_level(SK_INFO);   # structured audit trail to stderr (SK_INFO default)
     var h = cmdit_new("stiva");
     # Global flags — bind before OR after the verb (rust-old: root_path/image_path).

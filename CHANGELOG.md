@@ -5,6 +5,234 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.2.1] — 2026-12-26 — cyrius 6.7.24, and `run -d` is confined like `run`
+
+Moves cyrius 6.7.18 → 6.7.24 and all ten deps. With kavach 3.14.10 a detached container goes through
+runc, as a foreground one does, so it has a PID namespace, a masked `/proc` and 12 capabilities where it
+had none of them. The process stiva starts is then runc and not the payload, so `exec`, `top`, `stop` and
+`kill` find the payload for themselves. The compiler fault that kept raw offsets all over the hot paths
+is fixed upstream, and the workarounds are gone.
+
+### ⚠ Behaviour changes
+
+- **`stiva run -d` runs on the backend it was asked for.** Through 3.2.0 kavach detached every container
+  on its process path, `--backend oci` included. Read from a payload, rootless, under runc 1.6.1:
+
+  | `run -d`, OCI backend (the default) | 3.2.0 | 3.2.1 |
+  |---|---|---|
+  | `CapEff` | `000001ffffffffff` | `00000000a00405fb` |
+  | PID, UTS and IPC namespace | the host's | its own |
+  | `/proc` | none | masked, `/proc/sys` read-only |
+  | signal a process of the user's outside it | delivered | no such pid |
+
+- **The process backend holds 12 capabilities too**, on `run` and `run -d`. It enters the rootfs by
+  `pivot_root`, gives it kavach's own `/dev` where the image has one, and puts the payload in a Landlock
+  domain, so a signal to a process outside reads EPERM. It is still on the host's PID namespace.
+- **A payload with no handler for SIGTERM takes the whole grace to `stop`**, 10 s, on the OCI backend. It
+  is pid 1 of its own namespace, and the kernel drops a signal pid 1 does not handle, as under Docker. It
+  used to stop at once. A handler runs as before.
+- **`kill -s 9` ends the whole container** on the OCI backend, forked children included. It left them.
+- **`run -d` returns when the payload is running**, on both backends, and not when its process has been
+  forked. On the OCI backend that is 51 ms where it was 15, on the process one 18 where it was 15 (the
+  smallest of 60 alternating runs, on a busy machine). It fails if it takes 30 s.
+- **A `run -d` container can have a cgroup of its own.** runc makes one where the user's cgroup is
+  delegated, as under `systemd-run --user --scope`. `pause` then freezes that container, which 3.2.0
+  refused because it shared its cgroup, and `stats` counts it alone. In a login shell, and on the
+  process backend, it still shares one.
+- **`exec` joins every namespace the container has.** See Security.
+- **`stiva gc` fails while another stiva is adding an image to the same store**, with exit 1 and "another
+  stiva is adding an image; nothing was collected". `rmi` and `prune` then leave the blobs of what they
+  removed to the next `gc`. `image_store_gc` answers -2. See Fixed.
+- **A data root that no OCI runtime can take is refused** on that backend, by `run -d` too, with exit 1 and
+  no id. That is one whose path is not UTF-8, makes the rootfs longer than 4082 bytes or goes through a
+  directory the user may not search, and any where `/proc` is not mounted. 3.2.0's `run -d` took the first
+  three, as it ran on the process backend, which still does.
+- **Events and audit entries hold a container's id, whatever it was asked for by.** `stop web` wrote
+  `"container_id":"web"` into `events.jsonl`, and `pause`, `unpause` and the library's start and reap did
+  the same, as did the audit entries of stop, rm, kill and exec.
+
+### Security
+
+- **`exec` into a detached container ran on the host's network.** A rootless `exec` joined the user and
+  mount namespaces alone, so its command could connect to a service on the host's loopback while the
+  container itself could reach nothing. Measured with a listener there: `CONNECTED` in 3.2.0. It now joins
+  the PID, network, UTS and IPC namespaces as well, where the container has its own.
+- **A blob download whose headers come a byte at a time ends at its deadline** (sandhi 1.14.1). It went
+  on for as long as the server did. In the new test, with a deadline of 400 ms, 3.2.0 waited out the
+  server's whole 4 s, and did the same for a plain request to a server that never answers.
+
+### Added
+
+- **A detached container that had ended by the time `run -d` returned has its exit code on record**, and
+  a `died` event, and `wait` answers that code. A program the image does not have is always one: 1 from
+  runc, whose own words are then in `logs`, and 127 on the process backend, which logs nothing. The
+  code of a payload that exits as soon as it has started can still be missed: it was on record in 76 of
+  90 runs on the OCI backend and 60 of 90 on the process one, and in none of 90 under 3.2.0.
+- **A payload built with cyrius 6.7.21 or later reads its environment in every container.** An older one
+  reads `/proc`, which `run -d` now has on the OCI backend, and the process backend still has not.
+
+### Changed
+
+- **`container_manager_reap` answers -1 for a container whose end is on record**, as it was documented to.
+  It answered 1 again, with a second `died` event.
+- **Deps:** kavach 3.14.5 → 3.14.10, sigil 3.13.15 → 3.14.9, sakshi 2.5.10 → 2.7.1, libro 2.11.3 → 2.15.0,
+  majra 2.13.0 → 2.13.1, bote-core 3.8.15 → 3.9.0, nein 1.9.1 → 1.9.4, samay 1.5.1 → 1.5.2, ai-hwaccel
+  2.5.6 → 2.5.7, cmdit 1.5.0 → 1.5.3. ⚠ ai-hwaccel stops short of 2.6.0, whose new `_hex_digit` reads a
+  digit where patra's writes one, and a build binds one of the two for every call. sigil is the version
+  the toolchain folds, not its newest.
+- **The struct-id workarounds are gone.** Typed field reads could return garbage in silence, so `Image`,
+  `ImageRef`, `Layer`, `ContainerExecResult`, `ContainerStats`, `OverlayPaths` and the fleet structs were
+  read by offset, and so were `Container`, `ContainerConfig` and `VolumeMount` where a spec is built.
+  `src/agent.cyr` alone still does, so that it names no other file's type. cyrius fixed the two causes in
+  6.4.14 and 6.6.5. `tests/field_layout.cyr` and `tests/field_layout_run.cyr` compare typed reads with
+  words placed by offset, in every test unit that has the structs, which is what
+  [note 001](docs/architecture/001-cycc-struct-id-miscompile.md) asked for before they could go.
+- **kavach's backends register when a sandbox is first built**, not at every start. 3.14.8 builds its
+  scanner's tables there, which would have cost every command 1.2 ms.
+
+### Fixed
+
+- **The first runs of an image, several at once, damaged each other.** Each cleared away the layer that
+  another was still unpacking and wrote its own, so a container started on part of its image and exited
+  0, or did not start. Of 40 runs of a 400-file image, eight at a time on the OCI backend, 22 had every file in
+  3.2.0. Now 600 of 600 have, two to sixteen at a time on both backends. One process unpacks a layer and
+  the others wait for it. A layer that is there is used without waiting, as before.
+- **Images added at the same time were lost.** `import`, `load`, `tag`, `pull` and `build` each read
+  `index.json` and wrote it back with their own image in it, and exited 0. Of 48 images imported eight at
+  a time, 3.2.0 listed 35.
+- **`gc`, `rmi` and `prune` deleted the blobs of an image that another process was adding**, which the
+  index does not name until the end, so the new image could not be read. Beside a loop of `gc`, 28 of 35
+  imports that exited 0 were whole in 3.2.0. The index is also written before the blobs go, where a failed
+  write used to leave it naming an image that had none.
+- **A data root in any spelling but its own absolute path failed on the OCI backend.** runc looked for a
+  relative one in its bundle, and refused a rootfs with `.`, `..`, a doubled or trailing slash or a symlink
+  in it. crun took all but the relative ones. stiva now asks the kernel for the path before it hands the
+  rootfs over, so `--root ./data`, `data/`, a symlink and the same in `STIVA_ROOT` all work. `run`, `run -d`
+  and `exec` were tried with 46 roots, each by `--root`, by `STIVA_ROOT` and by the one over the other, on
+  both backends under runc 1.6.1, and the payload ran every time. 3.2.0's foreground `run` failed for 44
+  of the 46 on the OCI backend. 13 of them were also tried under runc 1.4.0 and under crun 1.21.
+- **`exec` failed for stiva as uid 0 of a user namespace** into a container on the process backend. It
+  joined namespaces that stiva is in already, which the kernel refuses there.
+- **Whether stiva holds `CAP_NET_ADMIN` is read wherever the kernel puts it.** 8 KB of `/proc/self/status`
+  were read, and with some 1,400 supplementary groups the line lies beyond.
+- **Two processes rotating the event log together could discard a retained generation.** The size check
+  and the rotation now happen under the lock the append takes. In the new test, eight writers on a small
+  log, 3.2.0's code kept 16 to 18 of the 40 files in five runs. A mount that refuses the lock, as NFS
+  without a lock service does, gets its events without it, as before, and there two rotations can still
+  meet.
+- **`container_manager_start` could return before a detached container was confined**, with a pid on
+  record that kavach was still working on. Read at once, that process was in the host's mount namespace
+  for 5 to 10 of 40 containers on the process backend in three runs of 3.2.0, and for none in three runs
+  now.
+- **A zstd layer made of several frames did not unpack**, if the frames declare their sizes: the buffer was
+  sized from the first. A corrupt zstd frame now fails at once instead of being tried again with larger
+  buffers.
+- **A rootless container's slirp4netns ran on after it**, when the container was stopped by name, when it
+  was killed and removed, and when it ended by itself and was removed or pruned. `stop`, `rm` and `prune`
+  end it now. Its socket stayed in `/tmp` every time, and goes with it. Measured with slirp4netns 1.3.3 on
+  both backends. pasta ends with the container.
+- **In the process that created a container its name now does what its id does**, for start, restart, stop,
+  wait and `container_manager_reap`. By name they did not find what that process holds of it: start said
+  that there was no runtime spec, and reap that the container still ran.
+- **`cp` and `export` failed as root, and `rm` and `prune` left the container's mount and its directory
+  behind.** There a container's rootfs is an overlay, and each of these looked for it in the memory of the
+  process that had mounted it. They ask the kernel now. Where the mount has gone, as after a reboot,
+  `cp` and `export` still refuse.
+- **A process that is being reaped no longer reads as a live one.** The kernel shows it as `X` for a moment
+  after `Z`, and only `Z` counted as ended.
+- **stiva runs on a machine that reports no invariant TSC**, as many virtual machines do not (sakshi
+  2.7.1). 3.2.0 ended there with exit code 1 at its first log line, so `run` ran nothing.
+- **An lstat could write into a caller's memory.** The one lstat buffer was a heap block made on first use,
+  so an embedder that called stiva inside an allocation scope got the block back while stiva kept the
+  pointer. It is static now.
+- **`stiva completions zsh` can be sourced**, where it printed errors and registered nothing, and bash
+  completes a verb after `--root=/x` (cmdit 1.5.3). Regenerate an installed script.
+- **A URL's host ends at `#`** (sandhi 1.14.1, RFC 3986 section 3.2), and `https://reg.test:443@evil.example/`
+  names `evil.example`, no longer `reg.test`. The origin check follows. The golden for the first moved with
+  it, and the test now also asks sandhi which host it would connect to.
+
+### Performance
+
+`cyrius bench`, the smallest of 5 alternating runs a side:
+
+| Benchmark | 3.2.0 | 3.2.1 |
+|---|---|---|
+| `gzip_compress_2mib` | 44.5 ms | 8.9 ms |
+| `gzip_decompress_2mib` | 8.5 ms | 0.85 ms |
+| `unpack_layer_gz_20_files_4kib` | 1.46 ms | 0.58 ms |
+| `build_copy_layer_20_files_4kib` | 3.30 ms | 0.82 ms |
+| `oci_manifest_to_jv+serialize` | 17.7 µs | 3.5 µs |
+| `event_log_append` | 7.3 µs | 7.7 µs |
+
+The codecs and JSON are the toolchain's. `event_log_append` is there because it now checks under the
+lock. The machine was busy, and the row in `bench-history.csv` is the least disturbed of six runs. Real
+commands, the smallest of 15 alternating runs: `import` 110 → 45 ms, a foreground `run` 51 → 47 ms on the
+OCI backend and 23 → 17 ms on the process one. The binary goes from 6.17 to 4.36 MB, and the `--dce` one
+`release.yml` ships from 3.21 to 1.52 MB.
+
+### Tests
+
+- **2892 → 3518** assertions, and `cli-smoke.sh` **164 → 256**. New in the smoke, "a detached container
+  from another process": on each backend `top`, `exec`, `kill -s 9` and `stop` reach the payload, `exec` is in
+  its namespaces as the host sees them, and no bundle is left in `/tmp`. "pause" asks the kernel whether a
+  container is alone in its cgroup and expects a refusal or a freeze accordingly, which is four assertions
+  more where the script itself runs in a delegated one. "an overlay rootfs" runs in a user namespace that
+  may mount. "several at once" starts eight first runs and eight imports together. "a data root however it is
+  spelled" reads what the payload printed for nine spellings, on each backend, with `run` and `run -d`. The
+  3.2.0 binary fails 30 of the 256, and at times the eight first runs too.
+- The smoke passes as root too, and with crun 1.21 in place of runc. Both, and the runs with pasta
+  installed, were in a virtual machine with Ubuntu 26.04 and runc 1.4.0, before "several at once", "a
+  data root however it is spelled" and the `exec` in "an overlay rootfs" were in it.
+- **A unit writes under a directory of its own** and removes it, and asserts that. The suite left over 200
+  files and folders in `/tmp`, at names two runs at once shared. It also passes as uid 0 of a user
+  namespace now, where 3.2.0's failed four `diff` assertions, whose test wrote beside the overlay that is
+  mounted there. And it passes at the usual soft limit of 1024 descriptors, where 3.2.0's failed one
+  assertion that needs a descriptor 1500.
+- The conditions of the spawn wait, of `exec`'s namespaces, of `container_manager_reap` and of the event
+  log's lock were removed or turned round one at a time, 28 in all, and a test fails for 25. The other
+  three answer for a stat that fails: on stiva's own program, on a payload's, and on the log's open
+  descriptor. The first two give the same answer without the check, and no test makes the third fail.
+- So was what turns a name into an id, ends a network helper, looks for an overlay, tells an ended process
+  from a live one or asks whether a cgroup is shared: 41 changes, and a test fails for 39. The other two
+  answer for a stat that fails, and the answer is the same without them.
+- And the locks of the store, what holds them, the search of a status file and the choice of namespaces:
+  59 changes, and a test fails for each. A test holds the lock itself and asks whether the other process
+  waits, so none of it hangs on which of two is faster.
+- And what finds the path of a rootfs and gives it to an OCI runtime: 19 changes, and a test fails for 16.
+  The other three answer for an open or a stat that fails, and the answer is the same without them.
+
+### Not closed
+
+- `exec` has no seccomp filter and holds every capability in the container's user namespace (roadmap
+  v3.2.3).
+- **Run as uid 0 of a user namespace that maps one id, the process backend fails** for an image with a
+  `/dev`: the payload exits 113. `unshare -Ur -m stiva run --backend process …` worked in 3.2.0. kavach
+  mounts a devpts there since 3.14.8, with a `gid=5` such a namespace does not map. `unshare --map-auto
+  --map-root-user -m` works, and so does the OCI backend (roadmap, upstream work).
+- **A `run -d` container that ends by itself keeps its slirp4netns** until `stop`, `rm` or `prune`: no
+  stiva process is there to see the end (roadmap v3.2.2).
+- Not measured: runsc, a port forward through pasta or slirp4netns, and a container on real aarch64
+  hardware.
+
+### CI
+
+- Both workflows download the toolchain installer and then run it. Piped into `sh`, a failed download was
+  an empty script that exited 0.
+
+### Docs
+
+- `SECURITY.md` says what each path holds, from new measurements, by backend and no longer by verb. Under
+  crun the capabilities, the namespaces and the filter are the same as under runc.
+- `docs/cli.md` said that `run -d` gets no `PATH`, that an image cannot be inspected and that an
+  Entrypoint is not used, and `quick-start.md` that nothing reads a Stivafile's `env`. None was true since
+  3.2.0. `docs/cli.md` says now that `run -d` prints an id and exits 0 for a payload that could not start,
+  and which exit code each backend gives one.
+- The roadmap blamed bayan for `[[stages]]`. bayan 1.11.0 can read them, and nothing here builds them yet.
+- [Note 003](docs/architecture/003-path-overrides-silently-win-over-tags.md) says that a `path` no longer
+  wins over its `tag`, since cyrius 6.7.6, and
+  [note 004](docs/architecture/004-two-rootfs-layouts.md) where an overlay container's files are.
+- What the roadmap planned for v3.2.1 and v3.2.2 is now v3.2.2 and v3.2.3.
+
 ## [3.2.0] — 2026-11-06 — a container runs what its image says
 
 An image's config used to be stored and ignored: `stiva run` needed a command, spelled as an absolute

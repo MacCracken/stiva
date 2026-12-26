@@ -30,6 +30,9 @@ include "src/agent.cyr"
 include "src/fleet.cyr"
 include "src/mcp.cyr"
 include "src/stiva_core.cyr"
+include "tests/scratch.cyr"
+include "tests/field_layout.cyr"
+include "tests/field_layout_run.cyr"
 
 # ── generate_spec (rust-old runtime.rs:172) ──
 fn _rt_make_container(cfg) {
@@ -247,8 +250,9 @@ fn _test_build_sandbox_fallback() {
     test_group("build_sandbox_fallback");
     kavach_init();
     # backend None, min_isolation_score None → OCI-if-available else PROCESS.
+    # The rootfs is one that is there, which the OCI backend asks for.
     var cfg: ContainerConfig = container_config_default();
-    var sp = generate_spec(_rt_make_container(cfg), "/rootfs");
+    var sp = generate_spec(_rt_make_container(cfg), _tp_root());
     var sb = build_sandbox(sp);
     assert(sb != 0, "fallback sandbox created");
     var cfgp = load64(sb + 8);   # Sandbox.config @ offset 8
@@ -324,27 +328,27 @@ fn _rp_cmd2(a, b) {
 
 # ── 3.1.2 audit ──
 
-# A fresh rootfs at /tmp/stiva_cp2/rootfs with symlinks and a FIFO the container "planted", a host
+# A fresh rootfs at stiva_cp2/rootfs with symlinks and a FIFO the container "planted", a host
 # file and a host directory they aim at, and a source file to copy in.
 fn _rp_cp_fixture() {
-    _stor_remove_dir_all("/tmp/stiva_cp2");
-    sys_mkdir("/tmp/stiva_cp2", 493);
-    sys_mkdir("/tmp/stiva_cp2/rootfs", 493);
-    sys_mkdir("/tmp/stiva_cp2/rootfs/data", 493);
-    sys_mkdir("/tmp/stiva_cp2/hostdir", 493);
-    file_write_all("/tmp/stiva_cp2/secret", "secret", 6);
-    file_write_all("/tmp/stiva_cp2/hostdir/inner", "inner", 5);
-    file_write_all("/tmp/stiva_cp2/src.txt", "PWNED", 5);
-    sys_symlink("/tmp/stiva_cp2/secret", "/tmp/stiva_cp2/rootfs/data/rd");
-    sys_symlink("/tmp/stiva_cp2/hostdir", "/tmp/stiva_cp2/rootfs/data/dirlink");
-    sys_mknodat(AT_FDCWD, "/tmp/stiva_cp2/rootfs/data/ff", 4516, 0);    # S_IFIFO | 0644
+    _stor_remove_dir_all(_tp("stiva_cp2"));
+    sys_mkdir(_tp("stiva_cp2"), 493);
+    sys_mkdir(_tp("stiva_cp2/rootfs"), 493);
+    sys_mkdir(_tp("stiva_cp2/rootfs/data"), 493);
+    sys_mkdir(_tp("stiva_cp2/hostdir"), 493);
+    file_write_all(_tp("stiva_cp2/secret"), "secret", 6);
+    file_write_all(_tp("stiva_cp2/hostdir/inner"), "inner", 5);
+    file_write_all(_tp("stiva_cp2/src.txt"), "PWNED", 5);
+    sys_symlink(_tp("stiva_cp2/secret"), _tp("stiva_cp2/rootfs/data/rd"));
+    sys_symlink(_tp("stiva_cp2/hostdir"), _tp("stiva_cp2/rootfs/data/dirlink"));
+    sys_mknodat(AT_FDCWD, _tp("stiva_cp2/rootfs/data/ff"), 4516, 0);    # S_IFIFO | 0644
     return 0;
 }
 
 # 1 iff the fixture's host file still reads "secret".
 fn _rp_secret_intact() {
     var buf = alloc(16);
-    var n = file_read_all("/tmp/stiva_cp2/secret", buf, 15);
+    var n = file_read_all(_tp("stiva_cp2/secret"), buf, 15);
     if (n != 6) { return 0; }
     return memeq(buf, "secret", 6);
 }
@@ -353,23 +357,23 @@ fn _rp_secret_intact() {
 fn _test_rp_cp_never_follows_a_planted_symlink() {
     test_group("rp_cp_never_follows_a_planted_symlink");
     _rp_cp_fixture();
-    var r = "/tmp/stiva_cp2/rootfs";
-    var src = "/tmp/stiva_cp2/src.txt";
-    assert_eq(copy_from_container(r, "/data/rd", "/tmp/stiva_cp2/out1"), 0 - 1, "out: a file link");
-    assert_eq(file_exists("/tmp/stiva_cp2/out1"), 0, "nothing was read through it");
-    assert_eq(copy_from_container(r, "/data/dirlink/inner", "/tmp/stiva_cp2/out2"), 0 - 1,
+    var r = _tp("stiva_cp2/rootfs");
+    var src = _tp("stiva_cp2/src.txt");
+    assert_eq(copy_from_container(r, "/data/rd", _tp("stiva_cp2/out1")), 0 - 1, "out: a file link");
+    assert_eq(file_exists(_tp("stiva_cp2/out1")), 0, "nothing was read through it");
+    assert_eq(copy_from_container(r, "/data/dirlink/inner", _tp("stiva_cp2/out2")), 0 - 1,
       "out: through a directory link");
-    assert_eq(file_exists("/tmp/stiva_cp2/out2"), 0, "nothing was read through that either");
+    assert_eq(file_exists(_tp("stiva_cp2/out2")), 0, "nothing was read through that either");
     assert_eq(copy_into_container(r, src, "/data/rd"), 0 - 1, "in: a file link");
     assert_eq(_rp_secret_intact(), 1, "the host file is untouched");
     assert_eq(copy_into_container(r, src, "/data/dirlink/new/sub/planted"), 0 - 1,
       "in: through a directory link");
-    assert_eq(file_exists("/tmp/stiva_cp2/hostdir/new"), 0, "no directory appeared on the host");
+    assert_eq(file_exists(_tp("stiva_cp2/hostdir/new")), 0, "no directory appeared on the host");
     assert_eq(copy_into_container(r, src, "/data/dirlink/inner"), 0 - 1, "in: over a host file");
-    assert_eq(file_exists("/tmp/stiva_cp2/hostdir/src.txt"), 0, "nor a file beside it");
+    assert_eq(file_exists(_tp("stiva_cp2/hostdir/src.txt")), 0, "nor a file beside it");
     # A tree is copied without its links.
-    assert_eq(copy_from_container(r, "/data", "/tmp/stiva_cp2/tree"), 0, "a tree copies");
-    assert_eq(_stor_lkind("/tmp/stiva_cp2/tree/rd"), 0 - 1, "its links are left behind");
+    assert_eq(copy_from_container(r, "/data", _tp("stiva_cp2/tree")), 0, "a tree copies");
+    assert_eq(_stor_lkind(_tp("stiva_cp2/tree/rd")), 0 - 1, "its links are left behind");
     return 0;
 }
 
@@ -377,23 +381,23 @@ fn _test_rp_cp_never_follows_a_planted_symlink() {
 fn _test_rp_cp_does_not_block_on_a_fifo() {
     test_group("rp_cp_does_not_block_on_a_fifo");
     _rp_cp_fixture();
-    var r = "/tmp/stiva_cp2/rootfs";
-    assert_eq(copy_from_container(r, "/data/ff", "/tmp/stiva_cp2/o"), 0 - 1, "out is refused");
-    assert_eq(copy_into_container(r, "/tmp/stiva_cp2/src.txt", "/data/ff"), 0 - 1, "in is refused");
+    var r = _tp("stiva_cp2/rootfs");
+    assert_eq(copy_from_container(r, "/data/ff", _tp("stiva_cp2/o")), 0 - 1, "out is refused");
+    assert_eq(copy_into_container(r, _tp("stiva_cp2/src.txt"), "/data/ff"), 0 - 1, "in is refused");
     return 0;
 }
 
 fn _test_rp_cp_into_a_directory() {
     test_group("rp_cp_into_a_directory");
     _rp_cp_fixture();
-    var r = "/tmp/stiva_cp2/rootfs";
-    var src = "/tmp/stiva_cp2/src.txt";
+    var r = _tp("stiva_cp2/rootfs");
+    var src = _tp("stiva_cp2/src.txt");
     assert_eq(copy_into_container(r, src, "/app/"), 0, "a trailing slash means a directory");
-    assert_eq(file_exists("/tmp/stiva_cp2/rootfs/app/src.txt"), 1, "the file keeps its name");
+    assert_eq(file_exists(_tp("stiva_cp2/rootfs/app/src.txt")), 1, "the file keeps its name");
     assert_eq(copy_into_container(r, src, "/data"), 0, "so does an existing directory");
-    assert_eq(file_exists("/tmp/stiva_cp2/rootfs/data/src.txt"), 1, "the file is inside it");
+    assert_eq(file_exists(_tp("stiva_cp2/rootfs/data/src.txt")), 1, "the file is inside it");
     assert_eq(copy_into_container(r, src, "/one/two/f.txt"), 0, "parents are created");
-    assert_eq(file_exists("/tmp/stiva_cp2/rootfs/one/two/f.txt"), 1, "at the name given");
+    assert_eq(file_exists(_tp("stiva_cp2/rootfs/one/two/f.txt")), 1, "at the name given");
     return 0;
 }
 
@@ -424,11 +428,11 @@ fn _rp_noop_cfg(name) {
 fn _test_rp_rm_goes_by_the_record() {
     test_group("rp_rm_goes_by_the_record");
     kavach_init();
-    var root = "/tmp/stiva-rm-store";
+    var root = _tp("stiva-rm-store");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var store = image_store_new(root);
-    var img = _test_import(store, "/tmp/stiva-rm.tar", "app", "v1", "x", 1);
+    var img = _test_import(store, _tp("stiva-rm.tar"), "app", "v1", "x", 1);
     var mgr = container_manager_new(root, store);
     assert_eq(container_manager_create(mgr, img, _rp_noop_cfg("../../x")), 0, "a path is no name");
     var rec = container_manager_create(mgr, img, _rp_noop_cfg("byname"));
@@ -445,11 +449,11 @@ fn _test_rp_rm_goes_by_the_record() {
 fn _test_rp_state_survives_parallel_commands() {
     test_group("rp_state_survives_parallel_commands");
     kavach_init();
-    var root = "/tmp/stiva-merge";
+    var root = _tp("stiva-merge");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var store = image_store_new(root);
-    var img = _test_import(store, "/tmp/stiva-merge.tar", "app", "v1", "x", 1);
+    var img = _test_import(store, _tp("stiva-merge.tar"), "app", "v1", "x", 1);
     var a = container_manager_new(root, store);
     var b = container_manager_new(root, store);
     assert(container_manager_create(a, img, _rp_noop_cfg("one")) != 0, "a creates one");
@@ -477,13 +481,13 @@ fn _test_rp_state_survives_parallel_commands() {
 # An unparseable file used to be overwritten by the next save, every record with it.
 fn _test_rp_corrupt_state_is_set_aside() {
     test_group("rp_corrupt_state_is_set_aside");
-    var root = "/tmp/stiva-corrupt";
+    var root = _tp("stiva-corrupt");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
-    file_write_all("/tmp/stiva-corrupt/state.json", "[{not json", 10);
+    file_write_all(_tp("stiva-corrupt/state.json"), "[{not json", 10);
     assert_eq(vec_len(container_state_read(root)), 0, "it reads as empty");
-    assert_eq(file_exists("/tmp/stiva-corrupt/state.json"), 0, "and is out of the way");
-    var aside = _img_scratch_path("/tmp/stiva-corrupt/state.json", ".corrupt");
+    assert_eq(file_exists(_tp("stiva-corrupt/state.json")), 0, "and is out of the way");
+    var aside = _img_scratch_path(_tp("stiva-corrupt/state.json"), ".corrupt");
     assert_eq(file_exists(aside), 1, "with its bytes kept");
     return 0;
 }
@@ -491,6 +495,18 @@ fn _test_rp_corrupt_state_is_set_aside() {
 # A descriptor stiva holds must not reach a payload: a directory fd defeats a chroot.
 fn _test_rp_high_fds_do_not_reach_the_payload() {
     test_group("rp_high_fds_do_not_reach_the_payload");
+    # A login shell often allows 1024. RLIMIT_NOFILE is 7, and the stdlib has no setrlimit.
+    var lim = alloc(16);
+    sys_getrlimit(7, lim);
+    var soft = load64(lim);
+    var nr = 160;
+    #ifdef CYRIUS_ARCH_AARCH64
+    nr = 164;
+    #endif
+    if (soft < 1501) {
+        store64(lim, 1501);
+        syscall(nr, 7, lim);
+    }
     var fd = file_open("/tmp", O_RDONLY, 0);
     assert(fd >= 0, "opened");
     assert_eq(sys_dup2(fd, 1500), 1500, "a descriptor well past 1024");
@@ -498,7 +514,7 @@ fn _test_rp_high_fds_do_not_reach_the_payload() {
     vec_push(args, "/bin/ls");
     vec_push(args, "/proc/self/fd");
     var buf = alloc(65536);
-    var n = _exec_capture2(args, 0, 0, buf, 65535, "/tmp/stiva-fd-err");
+    var n = _exec_capture2(args, 0, 0, buf, 65535, _tp("stiva-fd-err"));
     assert(n > 0, "the payload ran");
     if (n > 0) {
         store8(buf + n, 0);
@@ -506,6 +522,8 @@ fn _test_rp_high_fds_do_not_reach_the_payload() {
     }
     sys_close(1500);
     sys_close(fd);
+    store64(lim, soft);
+    syscall(nr, 7, lim);
     return 0;
 }
 
@@ -513,11 +531,11 @@ fn _test_rp_high_fds_do_not_reach_the_payload() {
 fn _test_rp_rm_refuses_a_paused_container() {
     test_group("rp_rm_refuses_a_paused_container");
     kavach_init();
-    var root = "/tmp/stiva-rm-paused";
+    var root = _tp("stiva-rm-paused");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var store = image_store_new(root);
-    var img = _test_import(store, "/tmp/stiva-rm-paused.tar", "app", "v1", "x", 1);
+    var img = _test_import(store, _tp("stiva-rm-paused.tar"), "app", "v1", "x", 1);
     var mgr = container_manager_new(root, store);
     var rec = container_manager_create(mgr, img, _rp_noop_cfg("frozen"));
     assert(rec != 0, "created");
@@ -533,12 +551,12 @@ fn _test_rp_rm_refuses_a_paused_container() {
 # `env` is in here, which is where secrets usually travel.
 fn _test_rp_state_file_is_private() {
     test_group("rp_state_file_is_private");
-    var root = "/tmp/stiva-state-mode";
+    var root = _tp("stiva-state-mode");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     assert_eq(container_state_save(root, vec_new()), 1, "saved");
     var sb = alloc(STAT_BUFSZ);
-    assert_eq(sys_stat("/tmp/stiva-state-mode/state.json", sb), 0, "it exists");
+    assert_eq(sys_stat(_tp("stiva-state-mode/state.json"), sb), 0, "it exists");
     assert_eq(_stor_st_mode(sb) & 511, 384, "0600");
     return 0;
 }
@@ -554,8 +572,8 @@ fn _rp_file_is(path, text) {
 # One stray byte used to mean the next add or check wrote the whole schedule away.
 fn _test_rp_cron_unreadable_store_is_left_alone() {
     test_group("rp_cron_unreadable_store_is_left_alone");
-    var root = "/tmp/stiva-cron-bad";
-    var path = "/tmp/stiva-cron-bad/cron.json";
+    var root = _tp("stiva-cron-bad");
+    var path = _tp("stiva-cron-bad/cron.json");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var bad = vec_new();
@@ -597,7 +615,7 @@ fn _rp_cron_tick(root, now_ns) {
 # Writing `now` over the watermark moved it backwards on a clock step, and what had fired fired again.
 fn _test_rp_cron_clock_steps_fire_nothing_twice() {
     test_group("rp_cron_clock_steps_fire_nothing_twice");
-    var root = "/tmp/stiva-cron-step";
+    var root = _tp("stiva-cron-step");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     assert_eq(cron_add(root, "job", "30 3 * * *", "img", vec_new()), 1, "added");
@@ -621,7 +639,7 @@ fn _test_rp_cron_clock_steps_fire_nothing_twice() {
 # A disabled job tracks the clock, or re-enabling it counts the gap as missed.
 fn _test_rp_cron_enabling_owes_nothing() {
     test_group("rp_cron_enabling_owes_nothing");
-    var root = "/tmp/stiva-cron-gap";
+    var root = _tp("stiva-cron-gap");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     assert_eq(cron_add(root, "job", "0 12 * * *", "img", vec_new()), 1, "added");
@@ -638,7 +656,7 @@ fn _test_rp_cron_enabling_owes_nothing() {
 # Adding the same schedule again must not fire this minute a second time.
 fn _test_rp_cron_replacing_keeps_its_place() {
     test_group("rp_cron_replacing_keeps_its_place");
-    var root = "/tmp/stiva-cron-again";
+    var root = _tp("stiva-cron-again");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     assert_eq(cron_add(root, "job", "* * * * *", "img", vec_new()), 1, "added");
@@ -653,7 +671,7 @@ fn _test_rp_cron_replacing_keeps_its_place() {
 # Two timers at one instant are two processes. Each job goes to exactly one of them.
 fn _test_rp_cron_checks_race() {
     test_group("rp_cron_checks_race");
-    var root = "/tmp/stiva-cron-race";
+    var root = _tp("stiva-cron-race");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     assert_eq(cron_add(root, "job", "* * * * *", "img", vec_new()), 1, "added");
@@ -688,14 +706,14 @@ fn _test_rp_cron_checks_race() {
 
 # Run a fake pasta that writes its argv one per line. Returns what it wrote, or 0.
 fn _rp_pasta_argv(ports) {
-    var bin = "/tmp/stiva-fake-pasta";
-    var out = "/tmp/stiva-fake-pasta.argv";
-    var script = "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > /tmp/stiva-fake-pasta.tmp\nmv /tmp/stiva-fake-pasta.tmp /tmp/stiva-fake-pasta.argv\n";  #skip-lint
+    var bin = _tp("stiva-fake-pasta");
+    var out = _tp("stiva-fake-pasta.argv");
+    var script = "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > \"$0.tmp\"\nmv \"$0.tmp\" \"$0.argv\"\n";
     sys_unlink(bin);
     sys_unlink(out);
     file_write_all(bin, script, strlen(script));
     sys_chmod(bin, 493);
-    assert(_rl_start_pasta(bin, 4242, ports, "/tmp/stiva-fake-pasta.log") != 0, "started");
+    assert(_rl_start_pasta(bin, 4242, ports, _tp("stiva-fake-pasta.log")) != 0, "started");
     var tries = 0;
     while (tries < 300 && file_exists(out) == 0) {
         sleep_ms(10);
@@ -746,11 +764,11 @@ fn _test_rp_pasta_flags_close_its_defaults() {
 # a local user could swap the rules before nft read them.
 fn _test_rp_nft_ruleset_never_touches_the_disk() {
     test_group("rp_nft_ruleset_never_touches_the_disk");
-    var bin = "/tmp/stiva-fake-nft";
-    var seen = "/tmp/stiva-fake-nft.seen";
-    var old = "/tmp/stiva-nft-ruleset.nft";
-    var canary = "/tmp/stiva-fake-nft.canary";
-    var script = "#!/bin/sh\ncat \"$2\" > /tmp/stiva-fake-nft.seen\n";
+    var bin = _tp("stiva-fake-nft");
+    var seen = _tp("stiva-fake-nft.seen");
+    var old = _tp("stiva-nft-ruleset.nft");
+    var canary = _tp("stiva-fake-nft.canary");
+    var script = "#!/bin/sh\ncat \"$2\" > \"$0.seen\"\n";
     sys_unlink(bin);
     sys_unlink(seen);
     sys_unlink(old);
@@ -769,7 +787,7 @@ fn _test_rp_nft_ruleset_never_touches_the_disk() {
 # A process that init reaps once it is done, since a test cannot wait on a grandchild. Returns its
 # pid. It sleeps for `ms`.
 fn _rp_orphan(ms) {
-    var note = "/tmp/stiva-orphan.pid";
+    var note = _tp("stiva-orphan.pid");
     sys_unlink(note);
     var c = sys_fork();
     if (c == 0) {
@@ -791,15 +809,35 @@ fn _rp_orphan(ms) {
     return atoi(buf);
 }
 
+# What the kernel shows of a process that has exited is Z, and X for as long as it takes to reap it. The
+# second read as a live process, for whoever looked twice.
+fn _rp_stat_ticks(text) {
+    var n = strlen(text);
+    var buf = alloc(n + 1);
+    memcpy(buf, text, n + 1);
+    return _cm_stat_start_ticks(buf, n);
+}
+
+fn _test_rp_an_exited_process_has_no_ticks() {
+    test_group("rp_an_exited_process_has_no_ticks");
+    assert_eq(_rp_stat_ticks("7 (a) S 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 4242 9 9\n"), 4242, "asleep");
+    assert_eq(_rp_stat_ticks("7 (a) R 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 4242 9 9\n"), 4242, "running");
+    assert_eq(_rp_stat_ticks("7 (Z) X) S 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 4242 9 9\n"), 4242, "a name like a state");
+    assert_eq(_rp_stat_ticks("7 (a) Z 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 4242 9 9\n"), 0, "a zombie");
+    assert_eq(_rp_stat_ticks("7 (a) X 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 4242 9 9\n"), 0, "one being reaped");
+    assert_eq(_rp_stat_ticks("7 (a) S 1 7\n"), 0, "a line cut short");
+    return 0;
+}
+
 # `wait` used to answer at once for a running container, and say 0.
 fn _test_rp_wait_outlasts_the_process() {
     test_group("rp_wait_outlasts_the_process");
     kavach_init();
-    var root = "/tmp/stiva-wait-gone";
+    var root = _tp("stiva-wait-gone");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var store = image_store_new(root);
-    var img = _test_import(store, "/tmp/stiva-wait-gone.tar", "app", "v1", "x", 1);
+    var img = _test_import(store, _tp("stiva-wait-gone.tar"), "app", "v1", "x", 1);
     var mgr = container_manager_new(root, store);
     var rec = container_manager_create(mgr, img, _rp_noop_cfg("w"));
     assert(rec != 0, "created");
@@ -828,10 +866,10 @@ fn _test_rp_wait_outlasts_the_process() {
 # and may be someone else's by the time a container stops.
 fn _test_rp_rootless_helper_is_only_signalled_with_its_ticks() {
     test_group("rp_rootless_helper_is_only_signalled_with_its_ticks");
-    var root = "/tmp/stiva-rl-stop";
+    var root = _tp("stiva-rl-stop");
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
-    sys_mkdir("/tmp/stiva-rl-stop/containers", 493);
+    sys_mkdir(_tp("stiva-rl-stop/containers"), 493);
     sys_mkdir(_cm_container_dir(root, "abc"), 493);
     var pf = _cm_rootless_pidfile(root, "abc");
     var pid = _rp_orphan(10000);
@@ -848,20 +886,212 @@ fn _test_rp_rootless_helper_is_only_signalled_with_its_ticks() {
     _cm_stop_rootless_net(root, "abc");
     sleep_ms(100);
     assert_eq(_cm_proc_start_ticks(pid), ticks, "a record with no ticks: it lives");
-    _cm_rootless_record(pf, pid);
+    # slirp4netns leaves its API socket behind, which is named for the container's pid.
+    var sock = _rl_sock_path(pid);
+    file_write_all(sock, "", 0);
+    wrong = _rt_cat3(wrong, " ", _rt_int_to_cstr(pid));
+    file_write_all(pf, wrong, strlen(wrong));
     _cm_stop_rootless_net(root, "abc");
+    assert_eq(file_exists(sock), 1, "a helper that is not ours keeps its socket");
+    _cm_rootless_record(pf, _rp_helper(pid, sock), pid);
+    _cm_stop_rootless_net(root, "abc");
+    assert_eq(_rp_goes(pid), 1, "its own record stops it");
+    assert_eq(file_exists(sock), 0, "and takes the socket away");
+    sys_unlink(sock);
+    # pasta has none, and then no other number in the record is taken for one.
+    # The file is named for its ticks here, and another run of this test can have a process of the same
+    # tick: take a name that is free, so that nobody else removes it.
+    var fd = 0 - 1;
     var tries = 0;
-    while (tries < 200 && _cm_proc_start_ticks(pid) != 0) {
+    while (fd < 0 && tries < 50) {
+        pid = _rp_orphan(10000);
+        ticks = _cm_proc_start_ticks(pid);
+        sock = _rl_sock_path(ticks);
+        fd = file_open(sock, O_WRONLY | O_CREAT | O_EXCL, 384);
+        if (fd < 0) {
+            _tp_kill(pid);
+            sleep_ms(7);                        # a tick is 10 ms
+        }
+        tries = tries + 1;
+    }
+    assert(fd >= 0, "a socket file of its own");
+    sys_close(fd);
+    _cm_rootless_record(pf, _rp_helper(pid, 0), ticks);
+    _cm_stop_rootless_net(root, "abc");
+    assert_eq(_rp_goes(pid), 1, "a record without one stops its helper as well");
+    assert_eq(file_exists(sock), 1, "and nothing else");
+    sys_unlink(sock);
+    return 0;
+}
+
+# A network helper's handle: its process, and its API socket or 0.
+fn _rp_helper(pid, sock) {
+    var h = alloc(24);
+    store64(h, pid);
+    store64(h + 8, NETWORK_ROOTLESS_BACKEND_AUTO);
+    store64(h + 16, sock);
+    return h;
+}
+
+# 1 once `pid`, which somebody else reaps, has gone. 0 when it is there after 2 s.
+fn _rp_goes(pid) {
+    var tries = 0;
+    while (tries < 200) {
+        if (_cm_proc_start_ticks(pid) == 0) { return 1; }
         sleep_ms(10);
         tries = tries + 1;
     }
-    assert_eq(_cm_proc_start_ticks(pid), 0, "its own record stops it");
+    return 0;
+}
+
+# Detached spawns on the process path: a child that becomes `sleep`, one that never becomes anything,
+# and none at all.
+fn _rp_sleep_spawn(sandbox, command, log_path) {
+    return spawned_process_new(_rp_late_exec("/bin/sleep", 0), 0, 0);
+}
+
+fn _rp_stuck_spawn(sandbox, command, log_path) {
+    return spawned_process_new(_rp_child(20000), 0, 0);
+}
+
+fn _rp_no_spawn(sandbox, command, log_path) { return 0; }
+
+# Give container `rec` a stand-in for a network helper, and answer its pid.
+fn _rp_give_helper(root, rec) {
+    var c: Container = rec;
+    var pid = _rp_orphan(20000);
+    _cm_rootless_record(_cm_rootless_pidfile(root, c.id), _rp_helper(pid, 0), 0);
+    return pid;
+}
+
+# The events in `root`'s log that are `event` of the container `id`.
+fn _rp_events(root, event, id) {
+    var want = _rt_cat3(_rt_cat3("\"event\":\"", event, "\",\"container_id\":\""), id, "\"");
+    var log = _rp_file_text(container_events_path(root));
+    var n = 0;
+    var at = strstr(log, want);
+    while (at >= 0) {
+        n = n + 1;
+        log = log + at + 1;
+        at = strstr(log, want);
+    }
+    return n;
+}
+
+# Every verb takes a name. What it does with one has to be what it does with the id: `stop <name>`
+# left the network helper running and the process unreaped, `start` and `restart` said there was no
+# spec, and the event of either named a container that no other event did.
+fn _test_rp_a_name_is_as_good_as_the_id() {
+    test_group("rp_a_name_is_as_good_as_the_id");
+    kavach_init();
+    var root = _tp("stiva-by-name");
+    _stor_remove_dir_all(root);
+    sys_mkdir(root, 493);
+    var conf: StivaConfig = stiva_config_default();
+    conf.root_path = root;
+    conf.image_path = root;
+    conf.audit_log = _tp("stiva-by-name/audit.log");
+    var s = stiva_new(conf);
+    var ss: Stiva = s;
+    var mgr = ss.containers;
+    var img = _test_import(ss.image_store, _tp("stiva-by-name.tar"), "app", "v1", "x", 1);
+    var cfg: ContainerConfig = _rp_noop_cfg("web");
+    cfg.detach = 1;
+    cfg.command = _rp_cmd1("/bin/x");
+    backend_register_spawn(KavachBackend.NOOP, &_rp_sleep_spawn);
+    var rec: Container = container_manager_create(mgr, img, cfg);
+
+    assert_eq(container_manager_start(mgr, "web"), STIVA_ERR_OK, "start");
+    var pid = rec.pid;
+    assert_eq(_rp_becomes_sleep(pid), 1, "and it runs");
+    assert_eq(_rp_events(root, "started", rec.id), 1, "its event has the id");
+    assert_eq(container_manager_reap(mgr, "web"), 0, "reap says that it still runs");
+    var helper = _rp_give_helper(root, rec);
+    assert_eq(stiva_stop(s, "web"), STIVA_ERR_OK, "stop");
+    assert(pid > 0 && sys_kill(pid, 0) < 0, "ended, and reaped");
+    assert_eq(rec.exit_status, 143, "so its exit code is known");
+    assert_eq(_rp_goes(helper), 1, "and its helper went with it");
+    assert_eq(_rp_events(root, "stopped", rec.id), 1, "under the id again");
+
+    assert_eq(container_manager_restart(mgr, "web"), STIVA_ERR_OK, "restart");
+    helper = _rp_give_helper(root, rec);
+    pid = rec.pid;
+    assert_eq(stiva_signal(s, "web", 9), STIVA_ERR_OK, "kill");
+    var res: ContainerExecResult = container_manager_wait(mgr, "web");
+    assert(res != 0, "wait has a result");
+    if (res != 0) { assert_eq(res.exit_code, 137, "with the exit code"); }
+    assert_eq(_rp_goes(helper), 1, "and ends the helper");
+
+    assert_eq(container_manager_restart(mgr, "web"), STIVA_ERR_OK, "once more");
+    helper = _rp_give_helper(root, rec);
+    pid = rec.pid;
+    _tp_kill(pid);
+    var r = 0;
+    var tries = 0;
+    while (r == 0 && tries < 500) {
+        sleep_ms(10);
+        r = container_manager_reap(mgr, "web");
+        tries = tries + 1;
+    }
+    assert_eq(r, 1, "reap records its end");
+    assert_eq(_rp_events(root, "died", rec.id), 1, "under the id");
+    assert_eq(_rp_goes(helper), 1, "and ends the helper too");
+
+    # One that ended with nobody here to reap it. `rm` removes the only record of its helper.
+    helper = _rp_give_helper(root, rec);
+    stiva_exec(s, "web", _rp_cmd1("/bin/x"), 0, 0);
+    assert_eq(stiva_rm(s, "web"), STIVA_ERR_OK, "rm");
+    assert_eq(_rp_goes(helper), 1, "ends it first");
+    assert_eq(_rp_events(root, "removed", rec.id), 1, "and says so of the id");
+    assert_eq(strstr(_rp_file_text(container_events_path(root)), "\"web\""), 0 - 1, "no event has the name");
+
+    # The same goes for the audit log. A container that is not there has nothing but what was typed.
+    var log = _rp_file_text(conf.audit_log);
+    assert_eq(strstr(log, "\"web\""), 0 - 1, "no audit entry has it");
+    var ops = 0;
+    var at = strstr(log, rec.id);
+    while (at >= 0) {
+        ops = ops + 1;
+        log = log + at + 1;
+        at = strstr(log, rec.id);
+    }
+    assert_eq(ops, 4, "stop, kill, exec and rm have the id");
+    stiva_stop(s, "web");
+    assert(strstr(_rp_file_text(conf.audit_log), "\"web\"") >= 0, "a stranger is named as it was typed");
+
+    # A start that fails, each way it can.
+    rec = container_manager_create(mgr, img, cfg);
+    backend_register_spawn(KavachBackend.NOOP, &_rp_no_spawn);
+    assert_eq(container_manager_start(mgr, "web"), STIVA_ERR_SANDBOX, "no process");
+    assert_eq(_rp_events(root, "start_failed", rec.id), 1, "is an event of the id");
+    var was = _RT_SPAWN_DEADLINE_MS;
+    _RT_SPAWN_DEADLINE_MS = 60;
+    backend_register_spawn(KavachBackend.NOOP, &_rp_stuck_spawn);
+    assert_eq(container_manager_start(mgr, "web"), STIVA_ERR_SANDBOX, "no payload in time");
+    assert_eq(_rp_events(root, "start_failed", rec.id), 2, "is one too");
+    _RT_SPAWN_DEADLINE_MS = was;
+    backend_register_spawn(KavachBackend.NOOP, 0);
+
+    # In the foreground.
+    cfg = _rp_noop_cfg("job");
+    cfg.command = _rp_cmd1("/bin/x");
+    rec = container_manager_create(mgr, img, cfg);
+    assert_eq(container_manager_start(mgr, "job"), STIVA_ERR_OK, "a job");
+    assert_eq(_rp_events(root, "started", rec.id), 1, "its event");
+    assert_eq(file_exists(_rt_cat2(_cm_container_dir(root, rec.id), "/container.log")), 1, "and its log");
+    cfg = _rp_noop_cfg("odd");
+    cfg.command = _rp_cmd1("/bin/x");
+    cfg.backend = "no-such-backend";
+    rec = container_manager_create(mgr, img, cfg);
+    assert_eq(container_manager_start(mgr, "odd"), STIVA_ERR_SANDBOX, "one with no backend to run it");
+    assert_eq(_rp_events(root, "start_failed", rec.id), 1, "its event");
+    _stor_remove_dir_all(root);
     return 0;
 }
 
 fn _test_rp_no_backend_means_no_helper() {
     test_group("rp_no_backend_means_no_helper");
-    assert_eq(start_rootless_network(99, 1, 0, "/tmp/stiva-rl-none.log"), 0, "nothing was started");
+    assert_eq(start_rootless_network(99, 1, 0, _tp("stiva-rl-none.log")), 0, "nothing was started");
     return 0;
 }
 
@@ -886,10 +1116,10 @@ fn _test_rp_proc_ppid() {
 # Writes to a cgroup apply to everything in it. Freezing a shared one froze the operator's session.
 fn _test_rp_cgroup_must_be_the_containers_alone() {
     test_group("rp_cgroup_must_be_the_containers_alone");
-    var d = "/tmp/stiva-fake-cg";
+    var d = _tp("stiva-fake-cg");
     _stor_remove_dir_all(d);
     sys_mkdir(d, 493);
-    var procs = "/tmp/stiva-fake-cg/cgroup.procs";
+    var procs = _tp("stiva-fake-cg/cgroup.procs");
     var me = sys_getpid();
     var mine = _rt_cat2(_rt_int_to_cstr(me), "\n");
     file_write_all(procs, mine, strlen(mine));
@@ -908,9 +1138,9 @@ fn _test_rp_cgroup_must_be_the_containers_alone() {
     file_write_all(procs, other, strlen(other));
     assert_eq(_rt_cgroup_holds_only(d, me), 0, "anyone else");
     file_write_all(procs, mine, strlen(mine));
-    sys_mkdir("/tmp/stiva-fake-cg/child", 493);
+    sys_mkdir(_tp("stiva-fake-cg/child"), 493);
     assert_eq(_rt_cgroup_holds_only(d, me), 0, "a child cgroup, whose processes it cannot list");
-    assert_eq(_rt_cgroup_holds_only("/tmp/stiva-no-such-cg", me), 0, "unreadable");
+    assert_eq(_rt_cgroup_holds_only(_tp("stiva-no-such-cg"), me), 0, "unreadable");
     # A test runs alongside its parent, so this has to refuse rather than freeze itself.
     assert_eq(pause_container(me), STIVA_ERR_RUNTIME, "pause refuses a shared cgroup");
     return 0;
@@ -934,7 +1164,7 @@ fn _rp_write_long_log(path, line, lines, last) {
 # Past the cap both readers used to read the oldest bytes, so the newest were never shown.
 fn _test_rp_long_logs_read_their_newest_end() {
     test_group("rp_long_logs_read_their_newest_end");
-    var p = "/tmp/stiva-long.log";
+    var p = _tp("stiva-long.log");
     _rp_write_long_log(p, "an old line of the log\n", 250000, "the newest\n");
     var t = container_log_tail(p, 1);
     assert(t != 0, "read");
@@ -949,8 +1179,8 @@ fn _test_rp_long_logs_read_their_newest_end() {
     var small = _img_read_tail(p, 4194304, cell);
     assert_eq(load64(cell), 22, "a short file comes back whole");
     assert_eq(memeq(small, "short\n", 6), 1, "from its start");
-    assert_eq(_img_read_tail("/tmp/stiva-no-such.log", 64, cell), 0, "an absent file");
-    var ap = "/tmp/stiva-long-audit.log";
+    assert_eq(_img_read_tail(_tp("stiva-no-such.log"), 64, cell), 0, "an absent file");
+    var ap = _tp("stiva-long-audit.log");
     var older = audit_entry_container(AUDIT_OP_START, "old", AUDIT_RESULT_SUCCESS, 0);
     var newer = audit_entry_container(AUDIT_OP_START, "fresh", AUDIT_RESULT_SUCCESS, 0);
     var line = _rt_cat2(audit_entry_to_json(older), "\n");
@@ -969,7 +1199,7 @@ fn _test_rp_long_logs_read_their_newest_end() {
 # Nothing below the cap can be fingerprinted, so a deep tree must never match a cached layer.
 fn _test_rp_a_too_deep_source_is_never_cached() {
     test_group("rp_a_too_deep_source_is_never_cached");
-    var top = "/tmp/stiva-deep-src";
+    var top = _tp("stiva-deep-src");
     _stor_remove_dir_all(top);
     sys_mkdir(top, 493);
     var at = top;
@@ -979,15 +1209,15 @@ fn _test_rp_a_too_deep_source_is_never_cached() {
         sys_mkdir(at, 493);
         i = i + 1;
     }
-    var a = _bld_source_fingerprint("/tmp", "stiva-deep-src");
-    var b = _bld_source_fingerprint("/tmp", "stiva-deep-src");
+    var a = _bld_source_fingerprint(_tp_root(), "stiva-deep-src");
+    var b = _bld_source_fingerprint(_tp_root(), "stiva-deep-src");
     assert_eq(streq(a, b), 0, "no two keys match");
-    var shallow = "/tmp/stiva-shallow-src";
+    var shallow = _tp("stiva-shallow-src");
     _stor_remove_dir_all(shallow);
     sys_mkdir(shallow, 493);
-    file_write_all("/tmp/stiva-shallow-src/f", "x", 1);
-    assert_eq(streq(_bld_source_fingerprint("/tmp", "stiva-shallow-src"),
-        _bld_source_fingerprint("/tmp", "stiva-shallow-src")), 1, "an ordinary one is stable");
+    file_write_all(_tp("stiva-shallow-src/f"), "x", 1);
+    assert_eq(streq(_bld_source_fingerprint(_tp_root(), "stiva-shallow-src"),
+        _bld_source_fingerprint(_tp_root(), "stiva-shallow-src")), 1, "an ordinary one is stable");
     return 0;
 }
 
@@ -1035,7 +1265,7 @@ fn _test_rp_replicas() {
 # A silently shorter key is a different key.
 fn _test_rp_load_key_is_never_cut_short() {
     test_group("rp_load_key_is_never_cut_short");
-    var p = "/tmp/stiva-long-key";
+    var p = _tp("stiva-long-key");
     var big = alloc(4097);
     memset(big, 66, 4097);
     var len = alloc(8);
@@ -1125,7 +1355,7 @@ fn _test_rp_dns_names_and_servers() {
     assert_eq(dns_registry_register(reg, "web", "172.17.0.2"), 0, "registered");
     assert_eq(dns_registry_register(reg, "a\nb", "172.17.0.3"), STIVA_ERR_NETWORK, "refused");
     assert_eq(dns_registry_resolve(reg, "a\nb"), 0, "and absent");
-    var d = "/tmp/stiva-dns-root";
+    var d = _tp("stiva-dns-root");
     _stor_remove_dir_all(d);
     sys_mkdir(d, 493);
     assert_eq(network_dns_inject_hosts(d, network_dns_parse_ipv4("172.17.0.2"), "a\nb"), STIVA_ERR_IO,
@@ -1134,7 +1364,7 @@ fn _test_rp_dns_names_and_servers() {
     assert_eq(dns_registry_inject_into(reg, d, "172.17.0.2", "a\nb"), STIVA_ERR_IO, "so does the registry");
     assert_eq(dns_registry_inject_into(reg, d, "172.17.0.2", "web"), STIVA_ERR_OK, "a good one writes");
     var sb = alloc(STAT_BUFSZ);
-    assert_eq(sys_stat("/tmp/stiva-dns-root/etc", sb), 0, "/etc exists");
+    assert_eq(sys_stat(_tp("stiva-dns-root/etc"), sb), 0, "/etc exists");
     assert_eq(_stor_st_mode(sb) & 511, 493, "and a payload that is not root can read it");
     var servers = network_dns_parse_resolv_conf("nameserver 127.0.0.53\nnameserver 1.1.1.1\n");
     assert_eq(vec_len(_network_dns_reachable(servers)), 1, "loopback does not reach the host");
@@ -1172,8 +1402,8 @@ fn _test_exec_container_bad_backend() {
 # ── scan_output (rust-old runtime.rs:565-604) — externalization gate ──
 # The four oracle cases (runtime.rs:2067-2127) plus what Cyrius exposes that
 # Rust hid: the verdict accessor, and QUARANTINE-vs-BLOCK. ContainerExecResult
-# fields are read by raw offset (exit_code@0 stdout@8 stderr@16 duration@24
-# timed_out@32) per the cycc struct-id 20/21 workaround.
+# fields are read by offset (exit_code@0 stdout@8 stderr@16 duration@24
+# timed_out@32), so that a wrong field read in the source is not matched here.
 fn _test_scan_output_clean_passes() {
     test_group("scan_output_clean_passes");
     kavach_init();
@@ -1235,8 +1465,7 @@ fn _test_scan_output_null_guards() {
     return 0;
 }
 
-# stderr is scanned too — gate_apply concatenates stdout + "\n" + stderr
-# (kavach.cyr:5148), so a secret on stderr alone must still block.
+# stderr is scanned too — gate_apply concatenates stdout + "\n" + stderr, so a secret on stderr alone must still block.
 fn _test_scan_output_scans_stderr() {
     test_group("scan_output_scans_stderr");
     kavach_init();
@@ -1298,9 +1527,8 @@ fn _img_ck_ref(input, exp_reg, exp_repo, exp_tag) {
     return 0;
 }
 
-# Reset a fixed-path test store to empty: drop index.json, the oci-layout
-# marker, and every blob (the store dirs use stable /tmp paths reused across
-# runs, so clean the OCI-layout state that image_import + remove/gc act on).
+# Reset a test store to empty: drop index.json, the oci-layout marker, and every blob, which is the
+# OCI-layout state that image_import + remove/gc act on.
 fn _test_store_reset(root) {
     xunlink(_img_cat2(root, "/index.json"));
     xunlink(_img_cat2(root, "/oci-layout"));
@@ -1328,16 +1556,14 @@ fn _test_import(store, tmpfile, name, tag, content, clen) {
 # Full run path through the manager: import an image, create a container
 # (CREATED), start it to completion (RUNNING→STOPPED), and check the exit code,
 # the persisted record, the container.log, and a lifecycle event on the bus.
-# This unit includes all 26 modules — the cycc-sensitive shape for Image /
-# ContainerExecResult field access on the create/start path.
 fn _test_cm_create_start_oneshot() {
     test_group("cm_create_start_oneshot");
     kavach_init();
-    var root = _rt_cat2("/tmp/stiva-cm-run-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-cm-run-"), _rt_int_to_cstr(getpid()));
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     var store = image_store_new(root);
-    var img = _test_import(store, "/tmp/stiva-cm-run.tar", "app", "v1",
+    var img = _test_import(store, _tp("stiva-cm-run.tar"), "app", "v1",
       "cm-rootfs", strlen("cm-rootfs"));
     assert_neq(img, 0, "image imported");
 
@@ -1394,7 +1620,7 @@ fn _test_cm_create_start_oneshot() {
 fn _test_cm_create_rootfs_populated() {
     test_group("cm_create_rootfs_populated");
     kavach_init();
-    var root = _rt_cat2("/tmp/stiva-cm-rootfs-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-cm-rootfs-"), _rt_int_to_cstr(getpid()));
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
 
@@ -1501,16 +1727,13 @@ fn _test_image_digest_helpers() {
 
 fn _test_image_blob_store() {
     test_group("image_blob_store");
-    var root = "/tmp/stiva_img_test_store";
+    var root = _tp("stiva_img_test_store");
     var store = image_store_new(root);
-    assert_eq(file_exists("/tmp/stiva_img_test_store/blobs/sha256"), 1, "blobs dir created");
-    assert_eq(file_exists("/tmp/stiva_img_test_store/manifests"), 1, "manifests dir created");
-    assert_eq(file_exists("/tmp/stiva_img_test_store/layers"), 1, "layers dir created");
+    assert_eq(file_exists(_tp("stiva_img_test_store/blobs/sha256")), 1, "blobs dir created");
+    assert_eq(file_exists(_tp("stiva_img_test_store/manifests")), 1, "manifests dir created");
+    assert_eq(file_exists(_tp("stiva_img_test_store/layers")), 1, "layers dir created");
     var data = "hello world";
     var digest = sha256_digest(data, 11);
-    # Idempotent: clear any blob left in the fixed /tmp store by a prior run
-    # (the Rust test used a fresh tempdir; this port uses a stable path).
-    xunlink(_img_blob_path(root, digest));
     assert_eq(image_store_has_blob(store, digest), 0, "blob absent before store");
     var path = image_store_store_blob(store, digest, data, 11);
     assert_eq(path != 0, 1, "store_blob ok");
@@ -1531,7 +1754,7 @@ fn _test_image_blob_store() {
 
 fn _test_image_index_round_trip() {
     test_group("image_index_round_trip");
-    var root = "/tmp/stiva_img_idx_rt";
+    var root = _tp("stiva_img_idx_rt");
     var store = image_store_new(root);
     assert_eq(store != 0, 1, "store created");
     _test_store_reset(root);
@@ -1540,7 +1763,7 @@ fn _test_image_index_round_trip() {
     assert_eq(vec_len(image_store_list(store)), 0, "empty index lists nothing");
 
     var content = "rootfs-A-contents";
-    var img = _test_import(store, "/tmp/stiva_img_idx_rt.tar", "alpine", "3.19", content, strlen(content));
+    var img = _test_import(store, _tp("stiva_img_idx_rt.tar"), "alpine", "3.19", content, strlen(content));
     assert_eq(img != 0, 1, "import ok");
     var im: Image = img;
     assert_eq(memeq(im.id, "sha256:", 7), 1, "id is a config digest");
@@ -1548,8 +1771,8 @@ fn _test_image_index_round_trip() {
     var il: Layer = vec_get(im.layers, 0);
 
     # oci-layout marker + index.json now exist (a valid OCI image layout).
-    assert_eq(file_exists("/tmp/stiva_img_idx_rt/oci-layout"), 1, "oci-layout marker written");
-    assert_eq(file_exists("/tmp/stiva_img_idx_rt/index.json"), 1, "index.json written");
+    assert_eq(file_exists(_tp("stiva_img_idx_rt/oci-layout")), 1, "oci-layout marker written");
+    assert_eq(file_exists(_tp("stiva_img_idx_rt/index.json")), 1, "index.json written");
 
     var listed = image_store_list(store);
     assert_eq(vec_len(listed), 1, "one image listed");
@@ -1574,14 +1797,14 @@ fn _test_image_index_round_trip() {
 
 fn _test_image_index_dedup_on_re_add() {
     test_group("image_index_dedup_on_re_add");
-    var root = "/tmp/stiva_img_idx_dedup";
+    var root = _tp("stiva_img_idx_dedup");
     var store = image_store_new(root);
     _test_store_reset(root);
 
     var c1 = "app-content-one";
     var c2 = "app-content-two-different";
-    _test_import(store, "/tmp/stiva_img_idx_dedup.tar", "app", "latest", c1, strlen(c1));
-    var img2 = _test_import(store, "/tmp/stiva_img_idx_dedup.tar", "app", "latest", c2, strlen(c2));
+    _test_import(store, _tp("stiva_img_idx_dedup.tar"), "app", "latest", c1, strlen(c1));
+    var img2 = _test_import(store, _tp("stiva_img_idx_dedup.tar"), "app", "latest", c2, strlen(c2));
     var i2: Image = img2;
 
     # Same reference "local/app:latest" → replaced, not duplicated.
@@ -1594,16 +1817,16 @@ fn _test_image_index_dedup_on_re_add() {
 
 fn _test_image_index_multiple() {
     test_group("image_index_multiple");
-    var root = "/tmp/stiva_img_idx_multi";
+    var root = _tp("stiva_img_idx_multi");
     var store = image_store_new(root);
     _test_store_reset(root);
 
     var ca = "content-a";
     var cb = "content-b";
     var cc = "content-c";
-    _test_import(store, "/tmp/stiva_img_idx_multi.tar", "app", "v0", ca, strlen(ca));
-    _test_import(store, "/tmp/stiva_img_idx_multi.tar", "app", "v1", cb, strlen(cb));
-    _test_import(store, "/tmp/stiva_img_idx_multi.tar", "app", "v2", cc, strlen(cc));
+    _test_import(store, _tp("stiva_img_idx_multi.tar"), "app", "v0", ca, strlen(ca));
+    _test_import(store, _tp("stiva_img_idx_multi.tar"), "app", "v1", cb, strlen(cb));
+    _test_import(store, _tp("stiva_img_idx_multi.tar"), "app", "v2", cc, strlen(cc));
 
     assert_eq(vec_len(image_store_list(store)), 3, "three distinct references");
     return 0;
@@ -1611,12 +1834,12 @@ fn _test_image_index_multiple() {
 
 fn _test_image_index_remove() {
     test_group("image_index_remove");
-    var root = "/tmp/stiva_img_idx_rm";
+    var root = _tp("stiva_img_idx_rm");
     var store = image_store_new(root);
     _test_store_reset(root);
 
     var content = "layer data to remove";
-    var img = _test_import(store, "/tmp/stiva_img_idx_rm.tar", "nginx", "latest", content, strlen(content));
+    var img = _test_import(store, _tp("stiva_img_idx_rm.tar"), "nginx", "latest", content, strlen(content));
     var im: Image = img;
     var layer: Layer = vec_get(im.layers, 0);
     assert_eq(image_store_has_blob(store, layer.digest), 1, "layer blob present");
@@ -1635,7 +1858,7 @@ fn _test_image_index_remove() {
 
 fn _test_image_index_remove_missing() {
     test_group("image_index_remove_missing");
-    var root = "/tmp/stiva_img_idx_rmmiss";
+    var root = _tp("stiva_img_idx_rmmiss");
     var store = image_store_new(root);
     _test_store_reset(root);
     # rust-old: Err(ImageNotFound) → sentinel -1 here.
@@ -1651,14 +1874,14 @@ fn _test_image_index_remove_missing() {
 # shared layer; a genuine cross-image shared layer awaits multi-layer builds.)
 fn _test_image_index_remove_shared_blob() {
     test_group("image_index_remove_shared_blob");
-    var root = "/tmp/stiva_img_idx_shared";
+    var root = _tp("stiva_img_idx_shared");
     var store = image_store_new(root);
     _test_store_reset(root);
 
     var ca = "image-A-rootfs";
     var cb = "image-B-rootfs";
-    var imgA = _test_import(store, "/tmp/stiva_img_idx_shared.tar", "app", "v1", ca, strlen(ca));
-    var imgB = _test_import(store, "/tmp/stiva_img_idx_shared.tar", "app", "v2", cb, strlen(cb));
+    var imgA = _test_import(store, _tp("stiva_img_idx_shared.tar"), "app", "v1", ca, strlen(ca));
+    var imgB = _test_import(store, _tp("stiva_img_idx_shared.tar"), "app", "v2", cb, strlen(cb));
     var a: Image = imgA;
     var b: Image = imgB;
     var la: Layer = vec_get(a.layers, 0);
@@ -1682,18 +1905,18 @@ fn _test_image_index_remove_shared_blob() {
 # add (which would orphan every other image). The add is refused instead.
 fn _test_image_index_corrupt_guard() {
     test_group("image_index_corrupt_guard");
-    var root = "/tmp/stiva_img_idx_corrupt";
+    var root = _tp("stiva_img_idx_corrupt");
     var store = image_store_new(root);
     _test_store_reset(root);
     var c1 = "keep-me";
-    _test_import(store, "/tmp/stiva_img_idx_corrupt.tar", "keep", "v1", c1, strlen(c1));
+    _test_import(store, _tp("stiva_img_idx_corrupt.tar"), "keep", "v1", c1, strlen(c1));
     assert_eq(vec_len(image_store_list(store)), 1, "one image before corruption");
 
     # Corrupt the index, then attempt a second import.
     var garbage = "{ this is not valid json";
     file_write_all(_img_cat2(root, "/index.json"), garbage, strlen(garbage));
     var c2 = "new-one";
-    var img2 = _test_import(store, "/tmp/stiva_img_idx_corrupt.tar", "new", "v1", c2, strlen(c2));
+    var img2 = _test_import(store, _tp("stiva_img_idx_corrupt.tar"), "new", "v1", c2, strlen(c2));
     assert_eq(img2, 0, "import refused on corrupt index (not a silent wipe)");
     return 0;
 }
@@ -1742,7 +1965,7 @@ fn _test_container_serde_nulls() {
 
 fn _test_container_state_save_load() {
     test_group("container_state_save_load");
-    var root = _rt_cat2("/tmp/stiva-st-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-st-"), _rt_int_to_cstr(getpid()));
     sys_mkdir(root, 493);
     var c1 = container_new("aaa", 0, "img", "ref:1", CONTAINER_STATE_STOPPED, 0 - 1, 10, 0 - 1,
       container_config_default(), 0);
@@ -1767,7 +1990,7 @@ fn _test_container_state_save_load() {
 fn _test_container_state_load_missing() {
     test_group("container_state_load_missing");
     # No state.json → fresh empty vec (rust-old Ok(HashMap::new())).
-    assert_eq(vec_len(container_state_load("/tmp/stiva-nonexistent-root-xyz")), 0, "missing -> empty");
+    assert_eq(vec_len(container_state_load(_tp("stiva-nonexistent-root-xyz"))), 0, "missing -> empty");
     return 0;
 }
 
@@ -1781,7 +2004,7 @@ fn _test_image_ref_new() {
 
 fn _test_image_store_tag() {
     test_group("image_store_tag");
-    var root = _rt_cat2("/tmp/stiva-tag-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-tag-"), _rt_int_to_cstr(getpid()));
     sys_mkdir(root, 493);
     var store = image_store_new(root);
     _test_store_reset(root);
@@ -1799,7 +2022,7 @@ fn _test_image_store_tag() {
 # ── cgroup stats read helpers (rust-old container_stats/read_cgroup_u64) ──
 fn _test_cgroup_read_helpers() {
     test_group("cgroup_read_helpers");
-    var d = _rt_cat2("/tmp/stiva-cg-", _rt_int_to_cstr(getpid()));
+    var d = _rt_cat2(_tp("stiva-cg-"), _rt_int_to_cstr(getpid()));
     sys_mkdir(d, 493);
     var mx = "max\n";
     file_write_all(_rt_cat2(d, "/memory.max"), mx, strlen(mx));
@@ -1817,13 +2040,13 @@ fn _test_cgroup_read_helpers() {
 # ── container_log_tail (rust-old log_tail) ──
 fn _test_container_log_tail() {
     test_group("container_log_tail");
-    var lp = _rt_cat2("/tmp/stiva-log-", _rt_int_to_cstr(getpid()));
+    var lp = _rt_cat2(_tp("stiva-log-"), _rt_int_to_cstr(getpid()));
     var content = "line1\nline2\nline3\nline4\n";
     file_write_all(lp, content, strlen(content));
     assert_eq(streq(container_log_tail(lp, 2), "line3\nline4\n"), 1, "tail 2 lines");
     assert_eq(streq(container_log_tail(lp, 0), content), 1, "tail 0 = whole file");
     assert_eq(streq(container_log_tail(lp, 99), content), 1, "tail > total = whole file");
-    assert_eq(container_log_tail("/tmp/stiva-nolog-xyz-zzz", 5), 0, "missing -> 0");
+    assert_eq(container_log_tail(_tp("stiva-nolog-xyz-zzz"), 5), 0, "missing -> 0");
     return 0;
 }
 
@@ -1878,9 +2101,9 @@ fn _t_exec_args(path) {
 
 fn _test_exec_capture2_splits_streams() {
     test_group("exec_capture2_splits_streams");
-    var stub = _t_exec_stub("/tmp/stiva-t-exec-split",
+    var stub = _t_exec_stub(_tp("stiva-t-exec-split"),
       "#!/bin/sh\necho to-stdout\necho to-stderr >&2\nexit 7\n");
-    var err_path = "/tmp/stiva-t-exec-split.err";
+    var err_path = _tp("stiva-t-exec-split.err");
     var buf = alloc(65536);
     var n = _exec_capture2(_t_exec_args(stub), 0, 0, buf, 65535, err_path);
     assert(n > 0, "stdout captured");
@@ -1909,9 +2132,9 @@ fn _test_exec_capture2_large_stderr_does_not_deadlock() {
     #
     # This test HANGS rather than fails if that regresses, which is the honest
     # signal — a deadlock is not an assertion failure.
-    var stub = _t_exec_stub("/tmp/stiva-t-exec-bigerr",
+    var stub = _t_exec_stub(_tp("stiva-t-exec-bigerr"),
       "#!/bin/sh\ni=0\nwhile [ $i -lt 2000 ]; do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done\necho done-stdout\nexit 3\n");   #skip-lint
-    var err_path = "/tmp/stiva-t-exec-bigerr.err";
+    var err_path = _tp("stiva-t-exec-bigerr.err");
     var buf = alloc(65536);
     var n = _exec_capture2(_t_exec_args(stub), 0, 0, buf, 65535, err_path);
     store8(buf + n, 0);
@@ -1925,9 +2148,9 @@ fn _test_exec_capture2_large_stderr_does_not_deadlock() {
 
 fn _test_exec_capture2_env_and_workdir() {
     test_group("exec_capture2_env_and_workdir");
-    var stub = _t_exec_stub("/tmp/stiva-t-exec-env",
+    var stub = _t_exec_stub(_tp("stiva-t-exec-env"),
       "#!/bin/sh\necho \"V=$STIVA_T_VAR\"\npwd\n");
-    var err_path = "/tmp/stiva-t-exec-env.err";
+    var err_path = _tp("stiva-t-exec-env.err");
     var env = vec_new();
     vec_push(env, "STIVA_T_VAR=hello");
     # PATH is deliberately absent: the child gets EXACTLY this environment, so a
@@ -1949,22 +2172,22 @@ fn _test_exec_capture2_missing_binary() {
     test_group("exec_capture2_missing_binary");
     var buf = alloc(1024);
     var n = _exec_capture2(_t_exec_args("/definitely/not/here"), 0, 0, buf, 1023,
-      "/tmp/stiva-t-exec-missing.err");
+      _tp("stiva-t-exec-missing.err"));
     assert_eq(n, 0, "no output from a binary that never executed");
     assert_eq(rt_last_exec_exit(), 127, "a failed execve is 127, not 0");
-    _rt_take_file("/tmp/stiva-t-exec-missing.err", 1024);
+    _rt_take_file(_tp("stiva-t-exec-missing.err"), 1024);
     return 0;
 }
 
 fn _test_exec_capture2_signalled_child() {
     test_group("exec_capture2_signalled_child");
-    var stub = _t_exec_stub("/tmp/stiva-t-exec-sig", "#!/bin/sh\nkill -9 $$\n");
+    var stub = _t_exec_stub(_tp("stiva-t-exec-sig"), "#!/bin/sh\nkill -9 $$\n");
     var buf = alloc(1024);
-    _exec_capture2(_t_exec_args(stub), 0, 0, buf, 1023, "/tmp/stiva-t-exec-sig.err");
+    _exec_capture2(_t_exec_args(stub), 0, 0, buf, 1023, _tp("stiva-t-exec-sig.err"));
     # 128 + signal, matching kavach's confine_capture, so an exit status means
     # the same thing whichever side produced it.
     assert_eq(rt_last_exec_exit(), 137, "SIGKILL -> 128 + 9");
-    _rt_take_file("/tmp/stiva-t-exec-sig.err", 1024);
+    _rt_take_file(_tp("stiva-t-exec-sig.err"), 1024);
     sys_unlink(stub);
     return 0;
 }
@@ -1975,9 +2198,9 @@ fn _test_exec_capture2_large_output_is_not_a_signal_death() {
     # exit 141 (SIGPIPE): the parent closed the pipe at the cap, the child died
     # on its next write, and a successful command looked like a signal death —
     # with the truncation silent besides.
-    var stub = _t_exec_stub("/tmp/stiva-t-exec-big",
+    var stub = _t_exec_stub(_tp("stiva-t-exec-big"),
       "#!/bin/sh\ni=0\nwhile [ $i -lt 3000 ]; do echo 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy'; i=$((i+1)); done\nexit 5\n");   #skip-lint
-    var err_path = "/tmp/stiva-t-exec-big.err";
+    var err_path = _tp("stiva-t-exec-big.err");
     var cap = 4096;
     var buf = alloc(cap + 1);
     var n = _exec_capture2(_t_exec_args(stub), 0, 0, buf, cap, err_path);
@@ -1988,12 +2211,12 @@ fn _test_exec_capture2_large_output_is_not_a_signal_death() {
     sys_unlink(stub);
 
     # A command that fits must NOT be flagged as truncated.
-    var small = _t_exec_stub("/tmp/stiva-t-exec-small", "#!/bin/sh\necho tiny\nexit 0\n");
+    var small = _t_exec_stub(_tp("stiva-t-exec-small"), "#!/bin/sh\necho tiny\nexit 0\n");
     var b2 = alloc(4096);
-    _exec_capture2(_t_exec_args(small), 0, 0, b2, 4095, "/tmp/stiva-t-exec-small.err");
+    _exec_capture2(_t_exec_args(small), 0, 0, b2, 4095, _tp("stiva-t-exec-small.err"));
     assert_eq(rt_last_exec_truncated(), 0, "output that fits is not flagged");
     assert_eq(rt_last_exec_exit(), 0, "and its exit code is 0");
-    _rt_take_file("/tmp/stiva-t-exec-small.err", 1024);
+    _rt_take_file(_tp("stiva-t-exec-small.err"), 1024);
     sys_unlink(small);
     return 0;
 }
@@ -2001,7 +2224,7 @@ fn _test_exec_capture2_large_output_is_not_a_signal_death() {
 fn _test_exec_capture2_empty_args() {
     test_group("exec_capture2_empty_args");
     var buf = alloc(64);
-    assert_eq(_exec_capture2(vec_new(), 0, 0, buf, 63, "/tmp/stiva-t-exec-empty.err"), 0 - 1,
+    assert_eq(_exec_capture2(vec_new(), 0, 0, buf, 63, _tp("stiva-t-exec-empty.err")), 0 - 1,
       "an empty argv is refused, not forked");
     return 0;
 }
@@ -2044,6 +2267,614 @@ fn _test_exec_scratch_path_is_per_exec() {
     return 0;
 }
 
+# `_rt_status_is_ns_init` of a status file that reads `text`.
+fn _rp_is_ns_init(text) {
+    var path = _tp("status");
+    file_write_all(path, text, strlen(text));
+    return _rt_status_is_ns_init(path);
+}
+
+# What /proc/<pid>/status says of a container's first process, from proc_pid_status(5): the pid in
+# each PID namespace the process is in, starting with the reader's.
+fn _test_container_init_status() {
+    test_group("container_init_status");
+    assert_eq(_rp_is_ns_init("Name:\tx\nPPid:\t1\nNSpid:\t4242\t1\nSeccomp:\t2\n"), 1, "pid 1 one namespace down");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t4242\t7\n"), 0, "another process of the container");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t4242\t11\n"), 0, "11 is not 1");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t1\n"), 0, "the host's own init");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t4242\t9\t1\n"), 0, "the init of a namespace the payload made");
+    assert_eq(_rp_is_ns_init("Name:\tNSpid:\t5\t1\nPPid:\t1\n"), 0, "a name that looks like the field");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t4242\t1"), 1, "cut off after the value");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSpid:\t4242\t1x\n"), 0, "not a number");
+    assert_eq(_rp_is_ns_init("Name:\tx\nNSp"), 0, "cut off in the field's name");
+    assert_eq(_rp_is_ns_init(""), 0, "nothing");
+    assert_eq(_rt_status_is_ns_init("/proc/4194305/status"), 0, "no such process: past the highest pid");
+
+    # The Groups line before it is as long as the user has groups. At 700 of them the field began past
+    # the 4095 bytes that were read, no container was ever found, and `run -d` ended it after 30 s.
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "Name:\tx\nGroups:\t");
+    var g = 0;
+    while (g < 700) {
+        str_builder_add_int(sb, 10000 + g);
+        str_builder_add_cstr(sb, " ");
+        g = g + 1;
+    }
+    str_builder_add_cstr(sb, "\nNSpid:\t4242\t1\n");
+    assert_eq(_rp_is_ns_init(str_cstr(str_builder_build(sb))), 1, "after 700 groups");
+
+    assert_eq(_rt_is_runtime_init("runc:[2:INIT]", "5"), 1, "runc before it execs the payload");
+    assert_eq(_rt_is_runtime_init("crun:[1:INIT]", "5"), 1, "or crun, should it name its own");
+    assert_eq(_rt_is_runtime_init("crun", "crun"), 1, "a runtime that keeps its own name");
+    assert_eq(_rt_is_runtime_init("sh", "5"), 0, "the payload");
+    assert_eq(_rt_is_runtime_init("runc", "5"), 0, "a payload called runc");
+    return 0;
+}
+
+# A kavach handle for `pid` as the OCI backend makes one, with a bundle directory of its own.
+fn _rp_oci_handle(pid, bundle) {
+    var ctx = alloc(OCI_SPAWN_SIZE);
+    memset(ctx, 0, OCI_SPAWN_SIZE);
+    OciSpawn_set_bundle(ctx, bundle);
+    var h = spawned_process_new(pid, 0, 0);
+    SpawnedProcess_set_ctx(h, ctx);
+    return h;
+}
+
+# A child that waits `ms` and exits 7.
+fn _rp_child(ms) {
+    var pid = sys_fork();
+    if (pid == 0) {
+        sleep_ms(ms);
+        sys_exit_group(7);
+    }
+    return pid;
+}
+
+# Become `sleep 30` by the program at `path`, for a child of a test to call.
+fn _rp_exec_sleep(path) {
+    var argv = alloc(24);
+    store64(argv, "sleep");
+    store64(argv + 8, "30");
+    store64(argv + 16, 0);
+    var envp = alloc(8);
+    store64(envp, 0);
+    sys_execve(path, argv, envp);
+    sys_exit_group(9);
+}
+
+# A child that is this program for `ms`, and the `sleep` at `path` from then on.
+fn _rp_late_exec(path, ms) {
+    var pid = sys_fork();
+    if (pid == 0) {
+        sleep_ms(ms);
+        _rp_exec_sleep(path);
+    }
+    return pid;
+}
+
+fn _rp_end(pid) {
+    var status = alloc(8);
+    _tp_kill(pid);
+    sys_waitpid(pid, status, 0);
+    return 0;
+}
+
+# 1 when `pid` runs `sleep`, by its arguments and so by none of what stiva goes by. An execve gives
+# the process its program and its name first and its arguments a moment later, and in between it has
+# none. Before it, it has this test's. One that has ended has none either, and never will.
+fn _rp_is_sleep(pid) {
+    var path = _rt_cat3("/proc/", _rt_int_to_cstr(pid), "/cmdline");
+    var tries = 0;
+    var args = _rp_file_text(path);
+    while (tries < 500 && strlen(args) == 0 && _cm_proc_start_ticks(pid) != 0) {
+        sleep_ms(1);
+        args = _rp_file_text(path);
+        tries = tries + 1;
+    }
+    return streq(args, "sleep");
+}
+
+# 1 once `pid` runs `sleep`, and 0 when it ends before that or is not there after 5 s.
+fn _rp_becomes_sleep(pid) {
+    var until = mono_now_ns() + 5000000000;
+    while (_rp_is_sleep(pid) == 0) {
+        if (_cm_proc_start_ticks(pid) == 0 || mono_now_ns() > until) { return 0; }
+        sleep_ms(10);
+    }
+    return 1;
+}
+
+# A forked child runs the test's program, or kavach's confinement, until it executes its own.
+fn _test_before_exec() {
+    test_group("before_exec");
+    var one = alloc(STAT_BUFSZ);
+    var two = alloc(STAT_BUFSZ);
+    memset(one, 0, STAT_BUFSZ);
+    memset(two, 0, STAT_BUFSZ);
+    store64(one, 64);  store64(one + 8, 7001);
+    store64(two, 64);  store64(two + 8, 7001);
+    assert_eq(_stor_st_same_file(one, two), 1, "the same device and inode");
+    store64(two + 8, 7002);
+    assert_eq(_stor_st_same_file(one, two), 0, "another inode");
+    store64(two + 8, 7001);  store64(two, 65);
+    assert_eq(_stor_st_same_file(one, two), 0, "that inode of another device");
+    assert_eq(sys_stat("/proc/self/exe", one), 0, "a real one");
+    assert_eq(_stor_st_ino(one), load64(one + 8), "has its inode where it is read");
+
+    var a = _rp_child(20000);
+    assert_eq(_rt_is_before_exec(a), 1, "forked, and still this program");
+    _tp_kill(a);
+    var tries = 0;
+    while (tries < 500 && sys_stat(_rt_cat3("/proc/", _rt_int_to_cstr(a), "/exe"), one) == 0) {
+        sleep_ms(10);
+        tries = tries + 1;
+    }
+    assert_eq(_rt_is_before_exec(a), 1, "ended and not waited for: its status says the rest");
+    _rp_end(a);
+    var b = _rp_late_exec("/bin/sleep", 0);
+    assert_eq(_rp_becomes_sleep(b), 1, "a child that runs sleep");
+    assert_eq(_rt_is_before_exec(b), 0, "it executed another");
+
+    # One that this user may run and not read. The kernel says nothing about it then. The copy is
+    # called `sleep` too: where one program is all of coreutils, its file name says which to be.
+    sys_mkdir(_tp("unreadable"), 448);
+    var exe = _tp("unreadable/sleep");
+    assert_eq(_stor_copy_file_streamed("/bin/sleep", exe, alloc(65536), 65536), 0, "a copy of sleep");
+    sys_chmod(exe, 73);                           # 0111
+    var c = _rp_late_exec(exe, 0);
+    assert_eq(_rp_becomes_sleep(c), 1, "a child that runs the copy");
+    assert_eq(_rt_is_before_exec(c), 0, "and another that may not be read");
+    _rp_end(c);
+
+    # The same for a container's first process, whose name is what changes.
+    assert_eq(_rt_init_is_payload(b, getpid()), 1, "the payload, beside a runtime of another name");
+    assert_eq(_rt_init_is_payload(getpid(), getpid()), 0, "still the runtime");
+    _rp_end(b);
+    assert_eq(_rt_init_is_payload(b, getpid()), 0, "gone again");
+    assert_eq(_rt_init_is_payload(getpid(), b), 0, "its runtime gone");
+    return 0;
+}
+
+# A stand-in for `runc run`. It makes a PID namespace, whose first process has the name runc gives
+# its own for `ms`, and is `sleep` from then on. It exits 3 where it may not make one.
+fn _rp_runtime(ms) {
+    var pid = sys_fork();
+    if (pid != 0) { return pid; }
+    # CLONE_NEWUSER | CLONE_NEWPID
+    if (syscall(SYS_UNSHARE, 0x30000000) < 0) { sys_exit_group(3); }
+    var init = sys_fork();
+    if (init == 0) {
+        syscall(SYS_PRCTL, 15, "runc:[2:INIT]", 0, 0, 0);       # PR_SET_NAME
+        sleep_ms(ms);
+        _rp_exec_sleep("/bin/sleep");
+    }
+    var status = alloc(8);
+    sys_waitpid(init, status, 0);
+    sys_exit_group(0);
+}
+
+# The container is there while runc still sets it up, on the host's filesystem or half confined.
+fn _test_spawned_payload_outlasts_the_runtime() {
+    test_group("spawned_payload_outlasts_the_runtime");
+    var bundle = _tp("bundle-init");
+    sys_mkdir(bundle, 448);
+    var a = _rp_runtime(400);
+    var h = _rp_oci_handle(a, bundle);
+    var pid = _rt_spawned_payload(h);
+    if (pid == a && spawned_exit_code(h) == 3) {
+        println("  not checked: this host makes no user namespace");
+        return 0;
+    }
+    assert_neq(pid, a, "the container and not the runtime");
+    assert_eq(_rp_is_sleep(pid), 1, "and the payload runs in it");
+    assert_eq(file_exists(bundle), 0, "with the bundle removed");
+    _tp_kill(pid);
+    assert_eq(spawned_wait(h), 0, "the runtime ends with it");
+    return 0;
+}
+
+# How often a start is asked after. A scan of /proc costs far more than a look at one process.
+fn _test_spawned_payload_asks_less_often() {
+    test_group("spawned_payload_asks_less_often");
+    var was = _RT_SPAWN_DEADLINE_MS;
+    var a = _rp_child(20000);
+    _RT_SPAWN_DEADLINE_MS = 1000;
+    assert_eq(_rt_spawned_payload(_rp_oci_handle(a, _tp("no-bundle"))), 0, "no container ever");
+    assert_eq(_rt_last_spawn_looks, 40 + 8, "every 5 ms up to 200, then every 100");
+    assert_eq(_rt_spawned_payload(spawned_process_new(a, 0, 0)), 0, "no program ever");
+    assert_eq(_rt_last_spawn_looks, 200 + 8, "every ms up to 200 where asking is cheap");
+    _RT_SPAWN_DEADLINE_MS = was;
+    _rp_end(a);
+    return 0;
+}
+
+fn _test_spawned_payload_outcomes() {
+    test_group("spawned_payload_outcomes");
+    var bundle = _rt_cat2(_tp("stiva-bundle-"), _rt_int_to_cstr(getpid()));
+    var cfg = _rt_cat2(bundle, "/config.json");
+    sys_mkdir(bundle, 448);
+    file_write_all(cfg, "{}", 2);
+    var was = _RT_SPAWN_DEADLINE_MS;
+    var status = alloc(8);
+
+    # The process backend's child is the payload itself, once kavach has confined it.
+    var p = _rp_late_exec("/bin/sleep", 150);
+    assert_eq(_rt_spawned_payload(spawned_process_new(p, 0, 0)), p, "no runtime in between");
+    assert_eq(_rp_is_sleep(p), 1, "and it runs its own program");
+    _rp_end(p);
+    var gone = _rp_child(20);
+    var hg = spawned_process_new(gone, 0, 0);
+    assert_eq(_rt_spawned_payload(hg), gone, "one that ended before that");
+    assert_eq(spawned_exit_code(hg), 7, "with its exit code");
+    var a = _rp_child(20000);
+    _RT_SPAWN_DEADLINE_MS = 60;
+    assert_eq(_rt_spawned_payload(spawned_process_new(a, 0, 0)), 0, "one that never gets there");
+
+    # A runtime that never gets as far as a container.
+    var h = _rp_oci_handle(a, bundle);
+    assert_eq(_rt_spawned_payload(h), 0, "not started in time");
+    assert_eq(spawned_alive(h), 1, "and left for the caller to end");
+    assert_eq(file_exists(cfg), 1, "with its bundle");
+    _tp_kill(a);
+    sys_waitpid(a, status, 0);
+
+    # One that ended: its exit code is known, and only here.
+    _RT_SPAWN_DEADLINE_MS = 20000;
+    var b = _rp_child(20);
+    var hb = _rp_oci_handle(b, bundle);
+    assert_eq(_rt_spawned_payload(hb), b, "ended before it was seen");
+    assert_eq(spawned_alive(hb), 0, "reaped");
+    assert_eq(spawned_exit_code(hb), 7, "with its exit code");
+    _RT_SPAWN_DEADLINE_MS = was;
+    _stor_remove_dir_all(bundle);
+    return 0;
+}
+
+# The first 64 KiB of `path` as a cstr, "" when it is not there.
+fn _rp_file_text(path) {
+    var buf = alloc(65536);
+    var n = file_read_all(path, buf, 65535);
+    if (n < 0) { n = 0; }
+    store8(buf + n, 0);
+    return buf;
+}
+
+# A detached spawn whose "runtime" is a child of this test that lives `_rp_fake_ms`.
+var _rp_fake_ms = 0;
+var _rp_fake_bundle = 0;
+var _rp_fake_pid = 0;
+
+fn _rp_fake_spawn(sandbox, command, log_path) {
+    _rp_fake_pid = _rp_child(_rp_fake_ms);
+    return _rp_oci_handle(_rp_fake_pid, _rp_fake_bundle);
+}
+
+# What `run -d` records of a container that did not come up.
+fn _test_cm_start_detached_not_started() {
+    test_group("cm_start_detached_not_started");
+    kavach_init();
+    var root = _rt_cat2(_tp("stiva-cm-det-"), _rt_int_to_cstr(getpid()));
+    _stor_remove_dir_all(root);
+    sys_mkdir(root, 493);
+    _rp_fake_bundle = _rt_cat2(root, "/bundle");
+    var store = image_store_new(root);
+    var img = _test_import(store, _tp("stiva-cm-det.tar"), "app", "v1", "cm-rootfs", 9);
+    var mgr = container_manager_new(root, store);
+    var cfg: ContainerConfig = container_config_default();
+    cfg.backend = "noop";
+    cfg.detach = 1;
+    var cmd = vec_new();
+    vec_push(cmd, "/bin/x");
+    cfg.command = cmd;
+    var was = _RT_SPAWN_DEADLINE_MS;
+    backend_register_spawn(KavachBackend.NOOP, &_rp_fake_spawn);
+
+    # The runtime gave up: `runc run` on a program the image does not have.
+    _rp_fake_ms = 20;
+    var rec: Container = container_manager_create(mgr, img, cfg);
+    assert_eq(container_manager_start(mgr, rec.id), STIVA_ERR_OK, "the spawn itself worked");
+    assert_eq(rec.state, CONTAINER_STATE_STOPPED, "ended");
+    assert_eq(rec.exit_status, 7, "with the exit code");
+    assert_eq(rec.pid, 0 - 1, "and no pid to signal");
+    var log = _rp_file_text(container_events_path(root));
+    var died = strstr(log, "\"event\":\"died\"");
+    assert(died >= 0, "and an event");
+    assert_eq(container_manager_reap(mgr, rec.id), 0 - 1, "nothing is left to reap");
+    log = _rp_file_text(container_events_path(root));
+    assert_eq(strstr(log + died + 1, "\"event\":\"died\""), 0 - 1, "so the event is there once");
+
+    # The runtime hangs. Nothing may be left of it.
+    _RT_SPAWN_DEADLINE_MS = 60;
+    _rp_fake_ms = 20000;
+    var slow: Container = container_manager_create(mgr, img, cfg);
+    assert_eq(container_manager_start(mgr, slow.id), STIVA_ERR_SANDBOX, "not started in time");
+    assert_eq(slow.state, CONTAINER_STATE_STOPPED, "stopped");
+    assert_eq(slow.pid, 0 - 1, "and no pid");
+    assert_eq(slow.exit_status, 143, "ended by the SIGTERM");
+    assert(sys_kill(_rp_fake_pid, 0) < 0, "the runtime is gone, and reaped");
+    var again: Container = container_manager_get(container_manager_new(root, store), slow.id);
+    assert_eq(again.state, CONTAINER_STATE_STOPPED, "and the record on disk says so");
+
+    backend_register_spawn(KavachBackend.NOOP, 0);
+    _RT_SPAWN_DEADLINE_MS = was;
+    _stor_remove_dir_all(root);
+    return 0;
+}
+
+fn _test_ns_differs() {
+    test_group("ns_differs");
+    assert_eq(_rt_ns_differs(getpid(), "pid"), 0, "our own is not another");
+    assert_eq(_rt_ns_differs(getpid(), "net"), 0, "for each of them");
+    assert_eq(_rt_ns_differs(getpid(), "no-such-namespace"), 0, "unknown");
+    assert_eq(_rt_ns_differs(0 - 1, "net"), 0, "no such process");
+    assert_eq(_rt_ns_is_ours(getpid(), "net"), 1, "ours");
+    assert_eq(_rt_ns_is_ours(getpid(), "no-such-namespace"), 0 - 1, "neither, when ours cannot be read");
+    assert_eq(_rt_ns_is_ours(0 - 1, "net"), 0 - 1, "nor when the other cannot");
+
+    # What `exec` asks nsenter for. To leave out one that it cannot tell would run the command outside.
+    var args = vec_new();
+    _rt_join_ns(args, getpid(), "net", "-n");
+    assert_eq(vec_len(args), 0, "the namespace we are in is not joined again");
+    _rt_join_ns(args, 0 - 1, "net", "-n");
+    assert_eq(vec_len(args), 1, "one that cannot be read is asked for");
+    return 0;
+}
+
+# 1 when `path`, asked for from the directory `cwd`, is `want` (0 for a path there is not).
+fn _rp_real_from(cwd, path, want) {
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (sys_chdir(cwd) != 0) { sys_exit_group(2); }
+        sys_exit_group(_rp_same(_rt_real_dir(path), want));
+    }
+    return _rp_exit_of(pid);
+}
+
+# 1 when both are the same text, or the same answer that is none.
+fn _rp_same(a, b) {
+    if (a <= 0 || b <= 0) { return a == b; }
+    return streq(a, b);
+}
+
+fn _rp_exit_of(pid) {
+    var status = alloc(8);
+    sys_waitpid(pid, status, 0);
+    if (WIFEXITED(load32(status)) == 0) { return 0 - 1; }
+    return WEXITSTATUS(load32(status));
+}
+
+# However a data root is spelled, an OCI runtime gets the one path of the rootfs that has no `.`, `..`,
+# doubled or trailing slash and no symlink in it.
+fn _test_real_dir_of_every_spelling() {
+    test_group("real_dir_of_every_spelling");
+    _stor_mkdir_p(_tp("rd/x/a"));
+    _stor_mkdir_p(_tp("rd/x/data"));
+    sys_symlink(_tp("rd/x/data"), _tp("rd/x/link"));
+    sys_symlink("../x/data", _tp("rd/x/rellink"));
+    sys_symlink(_tp("rd/x"), _tp("rd/mid"));
+    sys_symlink(_tp("rd/x/a"), _tp("rd/deep"));
+    var x = _tp("rd/x");
+    var want = _tp("rd/x/data");
+    assert_eq(_rp_same(_rt_real_dir(want), want), 1, "the path itself stays");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/data/")), want), 1, "a trailing slash goes");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/data//")), want), 1, "and two");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/data/.")), want), 1, "a dot at the end");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/./x/data")), want), 1, "a dot in the middle");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd//x/data")), want), 1, "a doubled slash");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/a/../data")), want), 1, "two dots");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/link")), want), 1, "a symlink");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/link/")), want), 1, "a symlink and a slash");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/x/rellink")), want), 1, "a relative symlink");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/mid/data")), want), 1, "a symlink in the middle");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/deep/../data")), want), 1, "two dots start where a symlink leads");
+
+    assert_eq(_rp_real_from(x, "data", want), 1, "a relative path");
+    assert_eq(_rp_real_from(x, "./data", want), 1, "with a dot");
+    assert_eq(_rp_real_from(x, "data/", want), 1, "with a slash");
+    assert_eq(_rp_real_from(x, "./a/../data", want), 1, "with two dots");
+    assert_eq(_rp_real_from(x, "../x/data", want), 1, "that starts with them");
+    assert_eq(_rp_real_from(x, "link", want), 1, "to a symlink");
+    assert_eq(_rp_real_from(want, ".", want), 1, "the current directory");
+    assert_eq(_rp_real_from(_tp("rd/mid"), "data", want), 1, "from a directory entered through a symlink");
+
+    # What the kernel's text for a removed directory ends in is a name like any other.
+    _stor_mkdir_p(_tp("rd/gone (deleted)"));
+    assert_eq(_rp_same(_rt_real_dir(_tp("rd/gone (deleted)/")), _tp("rd/gone (deleted)")), 1, "a name like that");
+    return 0;
+}
+
+# What has no such path is refused, and not handed over in the hope that the runtime takes it.
+fn _test_real_dir_refuses_what_has_none() {
+    test_group("real_dir_refuses_what_has_none");
+    _stor_mkdir_p(_tp("rn/data"));
+    file_write_all(_tp("rn/file"), "x", 1);
+    assert_eq(_rt_real_dir(_tp("rn/absent")), 0, "a directory that is not there");
+    assert_eq(_rt_real_dir(_tp("rn/file")), 0, "a file");
+    sys_symlink("absent", _tp("rn/dangling"));
+    assert_eq(_rt_real_dir(_tp("rn/dangling")), 0, "a symlink to nothing");
+
+    # Two bytes that no UTF-8 text has. A name in UTF-8 is as good as any.
+    var odd = _tp("rn/n..");
+    store8(odd + strlen(odd) - 2, 255);
+    store8(odd + strlen(odd) - 1, 254);
+    sys_mkdir(odd, 493);
+    assert_eq(_rt_real_dir(odd), 0, "a name that is not UTF-8");
+    var utf = _tp("rn/h\xC3\xA9");
+    sys_mkdir(utf, 493);
+    assert_eq(_rp_same(_rt_real_dir(utf), utf), 1, "one that is, outside ASCII");
+
+    # A working directory that was removed, beside one that has the name the kernel then gives it.
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_mkdir(_tp("rn/gone"), 493);
+        sys_mkdir(_tp("rn/gone (deleted)"), 493);
+        sys_chdir(_tp("rn/gone"));
+        sys_rmdir(_tp("rn/gone"));
+        sys_exit_group(_rt_real_dir(".") == 0);
+    }
+    assert_eq(_rp_exit_of(pid), 1, "one that was removed");
+
+    # The longest that is taken and one byte more, reached from below.
+    assert_eq(_rp_real_of_length(4082), 4082, "4082 bytes");
+    assert_eq(_rp_real_of_length(4083), 0, "and no more");
+    assert_eq(_rp_real_of_length(4500), 0, "nor what the kernel cannot spell");
+
+    # A directory that may be searched and not read is no obstacle, itself or on the way.
+    _stor_mkdir_p(_tp("rn/shut/data"));
+    sys_chmod(_tp("rn/shut"), 73);              # 0111
+    assert_eq(_rp_same(_rt_real_dir(_tp("rn/shut/")), _tp("rn/shut")), 1, "one that may not be read");
+    assert_eq(_rp_same(_rt_real_dir(_tp("rn/shut/data/")), _tp("rn/shut/data")), 1, "nor its parent");
+    # One that may not be searched is: from a working directory below it `.` opens, and nobody gets there
+    # by the path. Root may search everything.
+    pid = sys_fork();
+    if (pid == 0) {
+        sys_chdir(_tp("rn/shut/data"));
+        sys_chmod(_tp("rn/shut"), 0);
+        var open = sys_access(_tp("rn/shut/data"), 0);
+        var real = _rt_real_dir(".");
+        sys_chmod(_tp("rn/shut"), 493);
+        if (open == 0) { sys_exit_group(_rp_same(real, _tp("rn/shut/data"))); }
+        sys_exit_group(real == 0);
+    }
+    assert_eq(_rp_exit_of(pid), 1, "one below a directory that may not be searched");
+
+    # Without /proc nothing says what was opened.
+    pid = sys_fork();
+    if (pid == 0) {
+        # CLONE_NEWUSER | CLONE_NEWNS, and an empty directory over /proc
+        if (syscall(SYS_UNSHARE, 0x10020000) < 0) { sys_exit_group(3); }
+        if (sys_mount("none", "/proc", "tmpfs", 0, 0) != 0) { sys_exit_group(3); }
+        sys_exit_group(_rt_real_dir(_tp("rn/data")) == 0);
+    }
+    var np = _rp_exit_of(pid);
+    if (np == 3) { println("  not checked without /proc: this host lets nobody mount over it"); }
+    else { assert_eq(np, 1, "nor where /proc is not mounted"); }
+    return 0;
+}
+
+# The length of what `_rt_real_dir` answers for a directory whose path is `len` bytes, asked from inside.
+fn _rp_real_of_length(len) {
+    var out = _tp("rn/len");
+    sys_unlink(out);
+    var pid = sys_fork();
+    if (pid == 0) {
+        # Every name but the last is 200 bytes, and a slash goes before each.
+        var at = strlen(_tp("rn/data"));
+        sys_chdir(_tp("rn/data"));
+        var names = vec_new();
+        while (at < len) {
+            var take = 201;
+            if (len - at < take) { take = len - at; }
+            if (len - at - take == 1) { take = take - 1; }      # a name needs its slash and a byte
+            var name = alloc(take);
+            memset(name, 121, take - 1);
+            store8(name + take - 1, 0);
+            sys_mkdir(name, 493);
+            if (sys_chdir(name) != 0) { sys_exit_group(1); }
+            vec_push(names, name);
+            at = at + take;
+        }
+        var real = _rt_real_dir(".");
+        var text = "0";
+        if (real != 0) { text = _rt_int_to_cstr(strlen(real)); }
+        file_write_all(out, text, strlen(text));
+        # Removed from inside too: no path leads to the last of them.
+        var i = vec_len(names);
+        while (i > 0) {
+            i = i - 1;
+            sys_chdir("..");
+            sys_rmdir(vec_get(names, i));
+        }
+        sys_exit_group(0);
+    }
+    if (_rp_exit_of(pid) != 0) { return 0 - 1; }
+    var buf = alloc(16);
+    var n = file_read_all(out, buf, 15);
+    if (n <= 0) { return 0 - 1; }
+    store8(buf + n, 0);
+    return atoi(buf);
+}
+
+# The rootfs that kavach is given on `backend` for `rootfs`, or -1 when there is no sandbox.
+fn _rp_sandbox_rootfs(backend, rootfs) {
+    var cfg: ContainerConfig = container_config_default();
+    cfg.backend = backend;
+    var sb = build_sandbox(generate_spec(_rt_make_container(cfg), rootfs));
+    if (sb == 0) { return 0 - 1; }
+    return SandboxConfig_rootfs(Sandbox_config(sb));
+}
+
+# The rootfs crosses to kavach in one place, for `run` and `run -d` alike. Only a backend with a
+# config.json needs the real path. The process one enters what it is given, and so works from below a
+# directory whose path does not.
+fn _test_build_sandbox_gives_a_runtime_the_real_rootfs() {
+    test_group("build_sandbox_gives_a_runtime_the_real_rootfs");
+    kavach_init();
+    var sp: RuntimeSpec = generate_spec(_rt_make_container(container_config_default()), "/var/x/rootfs");
+    assert_streq(sp.rootfs, "/var/x/rootfs", "the spec has it as it was given");
+    _stor_mkdir_p(_tp("rs/data/rootfs"));
+    sys_symlink("data", _tp("rs/link"));
+    var typed = _tp("rs/link/./rootfs/");
+    var real = _tp("rs/data/rootfs");
+    assert_eq(_rp_same(_rp_sandbox_rootfs("process", typed), typed), 1, "the process backend gets what was typed");
+    assert_eq(_rp_same(_rp_sandbox_rootfs("process", _tp("rs/absent")), _tp("rs/absent")), 1, "there or not");
+    assert_eq(_rt_backend_is_oci(KavachBackend.OCI), 1, "runc and crun read a config.json");
+    assert_eq(_rt_backend_is_oci(KavachBackend.GVISOR), 1, "and so does runsc");
+    assert_eq(_rt_backend_is_oci(KavachBackend.PROCESS), 0, "the process backend has none");
+    if (backend_is_available(KavachBackend.OCI) == 0) {
+        println("  not checked through a sandbox: no OCI runtime here");
+        return 0;
+    }
+    assert_eq(_rp_same(_rp_sandbox_rootfs("oci", typed), real), 1, "an OCI runtime gets the real path");
+    assert_eq(_rp_sandbox_rootfs("oci", _tp("rs/absent")), 0 - 1, "without one there is no sandbox to start");
+    assert_eq(_rp_sandbox_rootfs("oci", 0), 0, "a spec that names no rootfs still makes one");
+    return 0;
+}
+
+# `exec` into a user namespace that kept the host's network, as one made by `unshare -Urm` does. It may
+# join a namespace that is the container's own, and joining the host's again is refused.
+fn _test_exec_beside_the_hosts_network() {
+    test_group("exec_beside_the_hosts_network");
+    var pid = sys_fork();
+    if (pid == 0) {
+        # CLONE_NEWUSER | CLONE_NEWNS
+        if (syscall(SYS_UNSHARE, 0x10020000) < 0) { sys_exit_group(3); }
+        _rp_exec_sleep("/bin/sleep");
+    }
+    var h = spawned_process_new(pid, 0, 0);
+    _rt_spawned_payload(h);
+    if (spawned_exit_code(h) == 3) {
+        println("  not checked: this host makes no user namespace");
+        return 0;
+    }
+    assert_eq(_rt_ns_differs(pid, "user"), 1, "its own user namespace");
+    assert_eq(_rt_ns_differs(pid, "net"), 0, "and the host's network");
+    var res = exec_in_container(_tp_root(), pid, _rp_vec("/bin/true", 0, 0), 0, 0);
+    assert(res != 0, "exec ran");
+    if (res != 0) {
+        var r: ContainerExecResult = res;
+        assert_eq(r.exit_code, 0, "and so did its command");
+    }
+    spawned_kill(h, 9);
+    spawned_wait(h);
+    return 0;
+}
+
+# A caller's backend stays: `kavach_init` would put kavach's own in its place.
+fn _test_kavach_ready_keeps_a_callers_backend() {
+    test_group("kavach_ready_keeps_a_callers_backend");
+    kavach_init();
+    var own = _backend_fp(KavachBackend.PROCESS, 0);
+    backend_register_exec(KavachBackend.PROCESS, &_rp_fake_spawn);
+    _rt_kavach_ready();
+    assert_eq(_backend_fp(KavachBackend.PROCESS, 0) == &_rp_fake_spawn, 1, "the caller's");
+    backend_register_exec(KavachBackend.PROCESS, 0);
+    _rt_kavach_ready();
+    assert_eq(_backend_fp(KavachBackend.PROCESS, 0) == own, 1, "kavach's own where there was none");
+    return 0;
+}
+
 fn _test_exec_in_container_empty_command() {
     test_group("exec_in_container_empty_command");
     # The oracle's only test for this function (rust-old/src/runtime.rs:1745).
@@ -2054,7 +2885,7 @@ fn _test_exec_in_container_empty_command() {
 
 fn _test_cm_exec_requires_running() {
     test_group("cm_exec_requires_running");
-    var root = "/tmp/stiva-t-cm-exec";
+    var root = _tp("stiva-t-cm-exec");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var mgr = container_manager_new(root, store);
@@ -2092,7 +2923,7 @@ fn _dv_find(entries, status, path) {
 
 fn _test_cm_diff_flattened_reports_a_c_d() {
     test_group("cm_diff_flattened_reports_a_c_d");
-    var root = "/tmp/stiva-t-diff";
+    var root = _tp("stiva-t-diff");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var mgr = container_manager_new(root, store);
@@ -2105,7 +2936,7 @@ fn _test_cm_diff_flattened_reports_a_c_d() {
     vec_push(entries, _tar_entry_new("app/gone.txt", 48, 420, 0, 0, 5, "gone\n"));
     vec_push(entries, _tar_entry_new("app/same.txt", 48, 420, 0, 0, 5, "same\n"));
     vec_push(entries, _tar_entry_new("app/size.txt", 48, 420, 0, 0, 5, "size\n"));
-    var tarp = "/tmp/stiva-t-diff.tar";
+    var tarp = _tp("stiva-t-diff.tar");
     xunlink(tarp);
     _stor_write_tar(entries, tarp);
     var img = image_import(store, tarp, "d", "v1");
@@ -2122,8 +2953,9 @@ fn _test_cm_diff_flattened_reports_a_c_d() {
     assert(clean != 0, "diff returned");
     assert_eq(vec_len(clean), 0, "an untouched rootfs reports no changes");
 
-    # Mutate the rootfs the way a running container would.
-    var rfs = _container_cat2(_cm_container_dir(root, rc.id), "/rootfs");
+    # Mutate the rootfs the way a running container would. As root it is an overlay and not a flat
+    # tree, and its changes are found another way.
+    var rfs = container_manager_get_rootfs(mgr, rc.id);
     _dv_write(_container_cat2(rfs, "/app/orig.txt"), "CHANGED-AND-LONGER\n");
     _dv_write(_container_cat2(rfs, "/app/added.txt"), "new\n");
     _dv_write(_container_cat2(rfs, "/app/size.txt"), "SIZE\n");
@@ -2145,7 +2977,7 @@ fn _test_cm_diff_flattened_reports_a_c_d() {
 
 fn _test_cm_diff_unknown_container() {
     test_group("cm_diff_unknown_container");
-    var root = "/tmp/stiva-t-diff2";
+    var root = _tp("stiva-t-diff2");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var mgr = container_manager_new(root, store);
@@ -2260,22 +3092,22 @@ fn _test_rootless_spawn_detached_does_not_wait() {
     # THE property that makes this different from _exec_capture2: slirp4netns and
     # pasta run for the container's lifetime, so a primitive that waits would
     # hang `run` forever.
-    var stub = "/tmp/stiva-t-rl-sleeper";
+    var stub = _tp("stiva-t-rl-sleeper");
     sys_unlink(stub);
-    var body = "#!/bin/sh\nsleep 30\n";
+    var body = "#!/bin/sh\nexec sleep 30\n";
     file_write_all(stub, body, strlen(body));
     sys_chmod(stub, 493);
     var args = vec_new();
     vec_push(args, stub);
     var t0 = mono_now_ns();
-    var pid = _rl_spawn_detached(args, "/tmp/stiva-t-rl.log");
+    var pid = _rl_spawn_detached(args, _tp("stiva-t-rl.log"));
     var elapsed_ms = (mono_now_ns() - t0) / 1000000;
     assert(pid > 0, "a pid is returned");
     # It must return immediately, not after the child's 30 s.
     assert(elapsed_ms < 2000, "returns immediately rather than waiting");
-    if (pid > 0) { sys_kill(pid, 9); }
+    if (pid > 0) { _tp_kill(pid); }
     sys_unlink(stub);
-    sys_unlink("/tmp/stiva-t-rl.log");
+    sys_unlink(_tp("stiva-t-rl.log"));
     return 0;
 }
 
@@ -2322,7 +3154,7 @@ fn _test_cron_expr_validation() {
 
 fn _test_cron_store_round_trip() {
     test_group("cron_store_round_trip");
-    var root = "/tmp/stiva-t-cron";
+    var root = _tp("stiva-t-cron");
     _stor_remove_dir_all(root);
     _stor_mkdir_p(root);
     assert_eq(vec_len(cron_store_load(root)), 0, "an absent store is empty");
@@ -2492,7 +3324,7 @@ fn _test_rp_local_is_a_registry() {
 # What `tag` names resolves as written, for every verb that goes through the store.
 fn _test_rp_tag_resolves_as_printed() {
     test_group("rp_tag_resolves_as_printed");
-    var root = "/tmp/stiva-rp-tag";
+    var root = _tp("stiva-rp-tag");
     _stor_remove_dir_all(root);
     _stor_mkdir_p(root);
     var entries = vec_new();
@@ -2518,7 +3350,7 @@ fn _test_rp_tag_resolves_as_printed() {
 # A name is a pointer. Removing one must not take the image from its other names.
 fn _test_rp_rmi_one_name() {
     test_group("rp_rmi_one_name");
-    var root = "/tmp/stiva-rp-rmi";
+    var root = _tp("stiva-rp-rmi");
     _stor_remove_dir_all(root);
     _stor_mkdir_p(root);
     var entries = vec_new();
@@ -2560,7 +3392,7 @@ fn _rp_cfg_image(store, json) {
 
 fn _test_rp_image_config_reads() {
     test_group("rp_image_config_reads");
-    var root = "/tmp/stiva-rp-cfg";
+    var root = _tp("stiva-rp-cfg");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var c = image_config_read(store, _rp_cfg_image(store,
@@ -2696,7 +3528,7 @@ fn _rp_touch(path, mode) {
 # below holding a real host path is a test that it does not.
 fn _test_rp_rootfs_program() {
     test_group("rp_rootfs_program");
-    var r = "/tmp/stiva-rp-root";
+    var r = _tp("stiva-rp-root");
     _stor_remove_dir_all(r);
     _stor_mkdir_p(_stor_cat2(r, "/usr/bin"));
     _stor_mkdir_p(_stor_cat2(r, "/data"));
@@ -2740,7 +3572,7 @@ fn _test_rp_rootfs_program() {
 
 fn _test_rp_resolve_command() {
     test_group("rp_resolve_command");
-    var r = "/tmp/stiva-rp-cmd";
+    var r = _tp("stiva-rp-cmd");
     _stor_remove_dir_all(r);
     _stor_mkdir_p(_stor_cat2(r, "/usr/bin"));
     _stor_mkdir_p(_stor_cat2(r, "/opt"));
@@ -2774,7 +3606,7 @@ fn _test_rp_resolve_command() {
 
 fn _test_rp_effective_config() {
     test_group("rp_effective_config");
-    var r = "/tmp/stiva-rp-eff";
+    var r = _tp("stiva-rp-eff");
     _stor_remove_dir_all(r);
     _stor_mkdir_p(_stor_cat2(r, "/usr/bin"));
     _rp_touch(_stor_cat2(r, "/usr/bin/entry"), 493);
@@ -2822,12 +3654,12 @@ fn _test_rp_effective_config() {
     assert_eq(streq(rl.workdir, "/rel/dir"), 1, "a relative WorkingDir is made absolute");
 
     # A link in the rootfs must not steer the mkdir out of it.
-    sys_symlink("/tmp", _stor_cat2(r, "/out"));
+    sys_symlink(_tp_root(), _stor_cat2(r, "/out"));
     var esc = image_config_new();
     store64(esc + 24, "/out/stiva-rp-escaped/x");
-    sys_rmdir("/tmp/stiva-rp-escaped");
+    sys_rmdir(_tp("stiva-rp-escaped"));
     _cm_effective_config(container_config_default(), esc, r);
-    assert_eq(_stor_lkind("/tmp/stiva-rp-escaped"), 0 - 1, "WorkingDir does not write through a link");
+    assert_eq(_stor_lkind(_tp("stiva-rp-escaped")), 0 - 1, "WorkingDir does not write through a link");
 
     var bad = image_config_new();
     vec_push(image_config_cmd(bad), "/bin/two words");
@@ -2910,7 +3742,7 @@ fn _rp_build_base(store, ctx, cfgjson) {
 # A derived image keeps what its base says, and the Stivafile's say wins.
 fn _test_rp_build_keeps_its_base() {
     test_group("rp_build_keeps_its_base");
-    var ctx = "/tmp/stiva-rp-derive";
+    var ctx = _tp("stiva-rp-derive");
     _stor_remove_dir_all(ctx);
     _stor_mkdir_p(ctx);
     var store = image_store_new(_stor_cat2(ctx, "/store"));
@@ -2969,7 +3801,7 @@ fn _test_rp_build_keeps_its_base() {
 
 fn _test_rp_build_refuses_a_corrupt_base() {
     test_group("rp_build_refuses_a_corrupt_base");
-    var ctx = "/tmp/stiva-rp-badbase";
+    var ctx = _tp("stiva-rp-badbase");
     _stor_remove_dir_all(ctx);
     _stor_mkdir_p(ctx);
     var store = image_store_new(_stor_cat2(ctx, "/store"));
@@ -3023,7 +3855,7 @@ fn _test_rp_resolve_cannot_be_spoofed() {
 # frees, and this once took 2.3 GiB for 40 KB of PATH.
 fn _test_rp_lookup_is_bounded() {
     test_group("rp_lookup_is_bounded");
-    var r = "/tmp/stiva-rp-bomb";
+    var r = _tp("stiva-rp-bomb");
     _stor_remove_dir_all(r);
     _stor_mkdir_p(_stor_cat2(r, "/usr/bin"));
     _rp_touch(_stor_cat2(r, "/usr/bin/real"), 493);
@@ -3180,7 +4012,7 @@ fn _test_rp_foreground_gate_warns() {
 # A create that fails owes nothing to `rm`: no record exists to find it by.
 fn _test_rp_failed_create_leaves_nothing() {
     test_group("rp_failed_create_leaves_nothing");
-    var root = "/tmp/stiva-rp-failcreate";
+    var root = _tp("stiva-rp-failcreate");
     _stor_remove_dir_all(root);
     _stor_mkdir_p(root);
     var store = image_store_new(_stor_cat2(root, "/store"));
@@ -3215,7 +4047,7 @@ fn _test_rp_printable() {
 # `local` is no host to dial. Both refuse before touching the client they are given.
 fn _test_rp_local_is_not_dialled() {
     test_group("rp_local_is_not_dialled");
-    var root = "/tmp/stiva-rp-dial";
+    var root = _tp("stiva-rp-dial");
     _stor_remove_dir_all(root);
     _stor_mkdir_p(root);
     var entries = vec_new();
@@ -3248,6 +4080,9 @@ fn _test_rp_merge_env() {
 # Every group in this file, in order.
 fn main() {
     alloc_init();
+    _tp_open();
+    _test_image_field_layout();
+    _test_run_field_layout();
     _test_container_log_tail();
     _test_cgroup_read_helpers();
     _test_image_ref_new();
@@ -3284,8 +4119,10 @@ fn main() {
     _test_rp_corrupt_state_is_set_aside();
     _test_rp_high_fds_do_not_reach_the_payload();
     _test_rp_rm_refuses_a_paused_container();
+    _test_rp_an_exited_process_has_no_ticks();
     _test_rp_wait_outlasts_the_process();
     _test_rp_rootless_helper_is_only_signalled_with_its_ticks();
+    _test_rp_a_name_is_as_good_as_the_id();
     _test_rp_no_backend_means_no_helper();
     _test_rp_proc_ppid();
     _test_rp_cgroup_must_be_the_containers_alone();
@@ -3364,6 +4201,18 @@ fn main() {
     _test_exec_capture2_empty_args();
     _test_exec_workdir_escape_refused();
     _test_exec_scratch_path_is_per_exec();
+    _test_container_init_status();
+    _test_before_exec();
+    _test_spawned_payload_outcomes();
+    _test_spawned_payload_outlasts_the_runtime();
+    _test_spawned_payload_asks_less_often();
+    _test_cm_start_detached_not_started();
+    _test_ns_differs();
+    _test_real_dir_of_every_spelling();
+    _test_real_dir_refuses_what_has_none();
+    _test_build_sandbox_gives_a_runtime_the_real_rootfs();
+    _test_exec_beside_the_hosts_network();
+    _test_kavach_ready_keeps_a_callers_backend();
     _test_exec_in_container_empty_command();
     _test_cm_exec_requires_running();
     _test_cm_diff_flattened_reports_a_c_d();
@@ -3383,8 +4232,9 @@ fn main() {
     _test_cron_due_uses_injected_clock();
     _test_cron_disabled_never_fires();
     _test_cron_strip_task_suffix();
+    _tp_close();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

@@ -2,13 +2,13 @@
 
 Tracks external specifications stiva implements or aligns with, current conformance level, and gaps.
 
-Last reviewed: 2026-11-06 (v3.1.2)
+Last reviewed: 2026-12-24 (v3.2.1)
 
 > **"Implemented" means the module logic exists and is tested — NOT that a container gets it.**
 > Where a capability is unreachable — from the CLI, or because the value is assembled and then
 > dropped at the kavach boundary — it is called out inline and listed under **Gaps**.
 >
-> ⚠ As of v3.1.2 those cases are: **CRIU** (not ported at all), **MCP `handle_run`**, the entire
+> ⚠ As of v3.2.1 those cases are: **CRIU** (not ported at all), **MCP `handle_run`**, the entire
 > **bridge/NAT/DNS network stack**, **`RuntimeSpec.mounts`**, **`RuntimeSpec.namespaces`**,
 > and **`process.user`**. When you add a row here, grep for a READER
 > before writing "Implemented": assembling a value and delivering it are separate steps.
@@ -26,23 +26,21 @@ Last reviewed: 2026-11-06 (v3.1.2)
     it, through kavach's `config_env`, with Docker's default `PATH` when neither names one. A bare
     program name resolves on that `PATH` inside the rootfs, on every backend.
   - Cgroups v2 resource limits (**memory, PIDs, CPU**) through the kavach policy, though no CLI flag
-    sets one (roadmap v3.2.2)
-  - Seccomp filters and `NO_NEW_PRIVS` on `run`, on both backends, and on `run -d`. ⛔ `exec` gets
-    `NO_NEW_PRIVS` alone. The OCI backend's spec also bounds the payload to 12 capabilities and sets
-    `maskedPaths` and `readonlyPaths`; the process backend and `run -d` have no such bound. See
-    SECURITY.md.
+    sets one (roadmap v3.2.3)
+  - Seccomp filters, `NO_NEW_PRIVS` and a bound of 12 capabilities on `run` and `run -d`, on both
+    backends. The OCI backend's spec also sets `maskedPaths` and `readonlyPaths`. ⛔ `exec` gets
+    `NO_NEW_PRIVS` alone. See SECURITY.md.
   - Signal forwarding
   - FD cleanup before exec (CVE-2024-21626 mitigation)
 - **Gaps**:
   - **Linux namespaces.** `RuntimeSpec.namespaces` is assembled and **never read**. The OCI backend
-    takes pid, ipc, uts, mount and user from kavach's spec emitter, and the process backend and
-    `run -d` get net, mount and user, so on `run -d` a container shares the **host PID namespace**.
-    Roadmap v3.4.1.
+    takes pid, net, ipc, uts, mount and user from kavach's spec emitter, and the process backend gets
+    net, mount and user, so there a container shares the **host PID namespace**. Roadmap v3.4.1.
   - **Mounts.** `RuntimeSpec.mounts` is assembled and never read, and `mount_volumes` has no caller.
-    The OCI backend mounts `/proc` and a `/dev` tmpfs itself; on `run -d` **no `/proc`, `/sys`, `/dev`
-    or bind mount is established**. There is no `-v` flag on `stiva run`. ID-mapped mounts are parsed,
-    never applied. Roadmap v3.2.2.
-  - **`process.user`.** `RuntimeSpec.user` is assembled and never read. Roadmap v3.2.2.
+    The OCI backend mounts `/proc` and a `/dev` tmpfs itself; on the process backend kavach mounts a
+    `/dev` where the image has one, and **no `/proc` or `/sys`**. No bind mount is made on either. There is no `-v` flag on `stiva run`. ID-mapped mounts are parsed,
+    never applied. Roadmap v3.2.3.
+  - **`process.user`.** `RuntimeSpec.user` is assembled and never read. Roadmap v3.2.3.
     (`process.cwd` works: `stiva run -w /app` is honoured on every backend.)
   - **`domainname` (v1.2.0)** — carried as far as kavach's `SandboxConfig` and dropped there.
   - **Cgroup IO throttling** — `io.max` is written by `apply_cgroup_limits`, but
@@ -64,7 +62,7 @@ Last reviewed: 2026-11-06 (v3.1.2)
     `WorkingDir` as defaults, by the rule in config.md: Entrypoint, then the caller's arguments or
     else Cmd. A `WorkingDir` that does not exist is made, up to 1024 bytes. A config that cannot be
     read refuses the container. ⛔ `User` is read and recorded, and not applied: the container runs as
-    root, with a warning (roadmap v3.2.2). `architecture` is read and warned about, not enforced.
+    root, with a warning (roadmap v3.2.3). `architecture` is read and warned about, not enforced.
   - Whiteouts (`.wh.<name>` / `.wh..wh..opq`) — applied at layer **MERGE** time, on the
     `flatten_layers` path only, which is the unprivileged fallback taken when the overlayfs mount
     fails. They cannot be applied at unpack, since a marker names a file in a *lower* layer.

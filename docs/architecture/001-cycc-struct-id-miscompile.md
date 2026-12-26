@@ -1,18 +1,20 @@
 # 001 — Typed struct field access can silently read garbage (cycc)
 
-**Status: last verified live at cyrius 6.4.78, by execution rather than by reading.
-NOT re-verified at 6.5.33, 6.6.2, 6.6.10, 6.6.20, 6.7.9 or 6.7.18** — the pin moved at 3.0.17, 3.0.20,
-3.0.21, 3.0.23, 3.1.0, 3.1.1 and 3.1.2 and no probe was run against any of them, so treat the status as *unknown at the current pin, and
-assume live*.
+**Status: fixed, and the workarounds are gone (3.2.1, cyrius 6.7.24).** Two compiler faults made
+up what this describes. Struct ids 20 and 21 met the SIMD sentinels until cyrius **6.4.14**. After
+that, a struct pointer held in a local that was declared after a closed block had its fields read off
+the stack frame instead of through the pointer, until **6.6.5**. That one depends on the function and
+not on the struct's id, and cyrius's changelog names a case of it here, the accelerator branch of
+`node_matches_constraints`, whose comment blamed the first.
 
-The full suite (2649 assertions) and the 102 CLI smoke assertions are green at 6.7.18 with the
-workarounds below still in place. **That is not evidence the bug is gone** — see "the
-expensive lesson" below, where a green probe and a green suite coexisted with live silent
-corruption. Assume live until someone runs the retirement checklist at the end of this
-document.
+What holds it now is `tests/field_layout.cyr` and `tests/field_layout_run.cyr`, which every test unit
+with these structs includes: typed reads compared with words placed by offset, in the two shapes that
+went wrong. The rest is kept as it was written, for the lesson in it.
 
-cycc assigns each struct a numeric id. Ids **20 and 21** collide with the SIMD `f64v2` /
-`f64v4` sentinels, so a scalar field access on such a struct can compile to a **vector
+---
+
+cycc assigned each struct a numeric id. Ids **20 and 21** collided with the SIMD `f64v2` /
+`f64v4` sentinels, so a scalar field access on such a struct could compile to a **vector
 load**. The consequences:
 
 - The read returns **garbage** — usually silently. Sometimes it **segfaults**, because a
@@ -22,7 +24,7 @@ load**. The consequences:
 - It is **per-compilation-unit**: it moves with the unit's struct-id assignment, so it is
   present in some `.tcyr` include sets and absent in others.
 
-## Why this is written down rather than fixed
+## Why this was written down rather than fixed
 
 It has been "fixed" upstream twice and regressed both times as stiva's struct count grew.
 6.4.14 fixed it; it came back. 6.4.76 partially fixed it, the workarounds were retired on
@@ -50,17 +52,17 @@ Two rules follow:
    read it back the way the code under test does. The latter reads the same garbage and
    passes.
 
-## What is in the code because of this
+## What was in the code because of this
 
-Raw-offset accessors — `_img_id`, `_img_layers`, `_img_manifest_digest`, `_layer_digest`,
-and the `load64(res + N)` reads in `scan_output`, `container_manager_start`,
-`_fleet_select_and_reserve` and the accel branch of `node_matches_constraints`. They are
-deliberate. Do not "clean them up".
+Raw-offset accessors (`_img_id`, `_img_layers`, `_img_manifest_digest`, `_layer_digest`) and
+`load64(res + N)` reads in `scan_output`, `container_manager_start`, `_fleet_select_and_reserve` and
+the accelerator branch of `node_matches_constraints`. 3.2.1 converted them all to typed reads. The
+accessors keep their names. `build_registration` in `src/agent.cyr` still reads a `Container` by
+offset, for another reason: it names no type of another file, so `cyrius check src/agent.cyr` passes.
 
-New code touching these structs is free to use `x.field` — §B, §C and later work do, and are
-green — but any *new* miscompile shows up as a wrong value long before it shows up as a
-crash, so bisect on values, not on signals.
-
-**Retiring the workarounds** needs: a probe green in *every* unit shape including the
-6-module `store.tcyr`, the actual conversion attempted (not just the probe), a full-suite
-run, and an assertion that would fail on a silent wrong value rather than only on a segfault.
+Retiring them asked for four things, and each was done: a probe in every unit shape, the conversion
+itself and not just the probe, a full-suite run, and an assertion that fails on a silent wrong value.
+Of the four repro programs in `docs/development/`, `cycc-bug-struct-sid-20-21.cyr` and
+`cycc-repro/repro_min.tcyr` also give the right answers at 6.7.24. The other two do not build there:
+`cycc-repro/repro.tcyr` calls `_repro2`, which nothing here defines, and `cycc-repro/mini.tcyr` has more
+structs than the compiler's limit of 1024.

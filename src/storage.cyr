@@ -12,14 +12,12 @@
 # inherited "empty directory" fallback is not usable.
 #
 # Layer unpacking (unpack_layer / prepare_layers) is implemented on the Cyrius
-# stdlib `sankoch` gzip_decompress + zstd_decompress and a hand-rolled USTAR
+# stdlib `sankoch` gzip_decompress_capped + zstd_decompress_capped and a hand-rolled USTAR
 # tar reader. Both compressed layer media types the OCI image-spec defines are
 # therefore supported on the unpack side.
 #
-# zstd DECODE landed in sankoch 2.5.0 (2026-07-10); the "zstd is absent from
-# sankoch" note this header used to carry was stale. zstd *encode*
-# (`zstd_compress`) exists too but stiva still builds gzip layers — switching
-# the writer is a separate decision, not a codec gap.
+# zstd *encode* (`zstd_compress`) exists too but stiva still builds gzip layers — switching the
+# writer is a separate decision, not a codec gap.
 #
 # Error mapping (mirrors error.cyr): Rust `Err(StivaError::X(String))`
 # becomes an integer sentinel here. parse_volume returns 0 (null) on an
@@ -223,6 +221,21 @@ fn setup_overlay(layers, container_root) {
     return overlay_paths_new(merged, upper, work, _stor_dup(container_root));
 }
 
+# 1 while an overlay is mounted at `{container_root}/merged`: that directory is then on another device
+# than the one that holds it. `setup_overlay` makes the directory whether or not its mount works, and
+# after a reboot the directory is there and the mount is not.
+#
+# st_dev is the first field of a Linux `struct stat`, on x86_64 and aarch64.
+#[must_use]
+fn _stor_overlay_mounted(container_root) {
+    var sb[144];
+    if (sys_lstat(container_root, &sb) != 0) { return 0; }
+    var here = load64(&sb);
+    if (sys_lstat(_stor_join(container_root, "merged"), &sb) != 0) { return 0; }
+    if (load64(&sb) == here) { return 0; }
+    return 1;
+}
+
 # Tear down overlay filesystem — unmount and clean up (rust-old:
 # teardown_overlay). Best-effort throughout: an unmount or rmdir failure is
 # ignored (Rust logs a warning / discards the Result). Always returns 0 (Ok).
@@ -358,7 +371,7 @@ fn mount_volumes(volume_specs, merged_rootfs) {
 
 # ── Layer unpacking (gzip-tar + zstd-tar) ──────────
 # rust-old drives flate2 (gzip) / zstd::stream::Decoder + tar stream decoders;
-# here we use the Cyrius stdlib `sankoch` gzip_decompress / zstd_decompress and
+# here we use the Cyrius stdlib `sankoch` gzip_decompress_capped / zstd_decompress_capped and
 # a hand-rolled USTAR reader.
 
 # Read an entire file into a fresh heap buffer: see _img_read_file.
@@ -491,15 +504,27 @@ fn _stor_st_size(sb) { return load64(sb + STAT_SIZE); }
 fn _stor_st_mtime(sb) { return load64(sb + STAT_MTIME); }
 #[must_use]
 fn _stor_st_mtime_ns(sb) { return load64(sb + STAT_MTIME_NSEC); }
+# st_ino. The stdlib's Linux Stat enum has no slot for it. An 8-byte st_dev comes before it on both
+# x86_64 and asm-generic/aarch64.
+#[must_use]
+fn _stor_st_ino(sb) { return load64(sb + 8); }
+# 1 when two stat results are of one file: an inode number says so only within one device.
+#[must_use]
+fn _stor_st_same_file(a, b) {
+    if (load64(a) == load64(b) && _stor_st_ino(a) == _stor_st_ino(b)) { return 1; }
+    return 0;
+}
 
-var _stor_sb = 0;       # one lstat buffer: an extraction lstats per entry, and alloc never frees
+# One lstat buffer, because an extraction lstats per entry and alloc never frees. Static, not a heap
+# block made on first use: a caller that opens an allocation scope takes such a block back with the
+# scope, and the next lstat would then write into whatever the caller put there.
+var _stor_sb[32];       # 256 bytes, over STAT_BUFSZ on every target
 
 # The S_IFMT bits of `path` without following a final symlink, or -1 when it is absent.
 #[must_use]
 fn _stor_lkind(path) {
-    if (_stor_sb == 0) { _stor_sb = alloc(STAT_BUFSZ); }
-    if (sys_lstat(path, _stor_sb) != 0) { return 0 - 1; }
-    return _stor_st_mode(_stor_sb) & 61440;
+    if (sys_lstat(path, &_stor_sb) != 0) { return 0 - 1; }
+    return _stor_st_mode(&_stor_sb) & 61440;
 }
 
 # Push the components of `path` onto `pending` so the first is popped first.
@@ -588,7 +613,7 @@ fn _stor_rootfs_is_program(rootfs, path) {
     }
     if (cur == rlen) { return 0; }
     if (_stor_lkind(full) != 32768) { return 0; }
-    if ((_stor_st_mode(_stor_sb) & 73) == 0) { return 0; }
+    if ((_stor_st_mode(&_stor_sb) & 73) == 0) { return 0; }
     return 1;
 }
 
@@ -1055,37 +1080,12 @@ fn _stor_extract_tar(tar, tar_len, dest) {
     return _stor_extract_tar_x(tar, tar_len, dest, 0);
 }
 
-# ── gzip compression (streaming — the batch encoder is unusable) ──────────
+# ── gzip compression ──────────────────────────────────────────────────────
 #
-# UPSTREAM BUG — sankoch's batch `gzip_compress` / `deflate_compress*` writes a
-# MALFORMED stream for any input larger than DEFLATE_BLOCK_SIZE (1 MiB).
-#
-# `_deflate_compress_level_inner` (lib/sankoch.cyr:4814) chunks the input into
-# 1 MiB outer blocks and resumes each next block at `block_end`. But the
-# per-block encoders — `_deflate_compress_fixed_block` (:4845, levels 1-3) and
-# `_deflate_compress_dynamic_block` (:5100, levels 4-9) — legitimately run PAST
-# `block_end`: they match against the FULL `src`, so a match starting just
-# below the boundary carries up to LZ77_MAX_MATCH (258) bytes over it. That
-# overshoot is discarded by the chunker and re-emitted by the following block,
-# so the stream decodes to `src_len + overshoot` bytes and the gzip trailer's
-# CRC-32 no longer matches — `gzip_decompress` returns -ERR_CHECKSUM_MISMATCH
-# (-5), which `unpack_layer` maps to its -1 sentinel. Measured on a 2 MB input:
-# 220 bytes duplicated at offset 1048576, decoded length 2000220. GNU `gunzip`
-# rejects the very same stream at the very same offset, so this is a genuinely
-# malformed stream, not a decoder disagreement — and the sankoch DECODER is
-# correct (streams from GNU gzip round-trip byte-exact).
-#
-# The STREAMING encoder is not affected: `_denc_consume` (:5373) stores the
-# offset its LZ77 loop actually reached back into the encoder ctx, so an
-# overshoot carries into the next consume instead of being re-encoded. It is
-# also byte-compatible with GNU gunzip, and compresses marginally SMALLER than
-# the batch path (4904 vs 4943 bytes on that same 2 MB input) — RFC 1951 caps
-# back-references at 32 KiB regardless, so the 1 MiB outer chunk never bought
-# any extra match reach to lose.
-#
-# Every gzip layer blob stiva WRITES therefore goes through here. Layers stiva
-# READS are unaffected (they come from a correct encoder), so
-# `_stor_unpack_gz_bytes` below is unchanged.
+# Every gzip layer blob stiva WRITES goes through the streaming encoder. It had to: until sankoch
+# 2.7.6 the batch `gzip_compress` repeated up to 258 bytes at every 1 MiB boundary, so a larger
+# layer failed its own CRC-32. That is fixed. The streaming form stays because its bytes are the
+# ones the layer digests in existing stores were made from.
 #
 # Feed size for `gzip_enc_write`. The encoder copies input through a 64 KiB
 # sliding window and consumes it as it goes, so this bounds nothing but the
@@ -1097,14 +1097,13 @@ var _STOR_GZ_FEED = 262144;
 # negative sankoch ERR_* on failure. `dst_cap` must be >= 18 (10-byte header +
 # 8-byte trailer).
 #
-# `gzip_enc_init` takes sankoch's mutex and `gzip_enc_finish` is what RELEASES
-# it, so finish MUST run even after a write error — hence the sticky `werr`
-# rather than an early return.
+# `gzip_enc_finish` hands the encoder's tables back, so it runs even after a write error: hence the
+# sticky `werr` rather than an early return.
 #[must_use]
 fn _stor_gzip_compress(src, src_len, dst, dst_cap) {
     if (src_len < 0) { return 0 - 1; }
     var ctx = gzip_enc_init(6, dst, dst_cap);
-    if (ctx == 0) { return 0 - 1; }        # bad args / OOM (lock already released)
+    if (ctx == 0) { return 0 - 1; }        # bad args / OOM
 
     var off = 0;
     var werr = 0;
@@ -1115,7 +1114,7 @@ fn _stor_gzip_compress(src, src_len, dst, dst_cap) {
         off = off + take;
     }
 
-    var out = gzip_enc_finish(ctx);        # releases the mutex on every path
+    var out = gzip_enc_finish(ctx);
     if (werr < 0) { return werr; }
     return out;
 }
@@ -1130,8 +1129,8 @@ fn _stor_gzip_compress(src, src_len, dst, dst_cap) {
 #   * zstd DECLARES its output size — Frame_Content_Size is read straight out
 #     of the attacker-supplied frame header, so honouring it blindly is
 #     allocation amplification: a 100-byte blob can declare 1 TiB.
-#   * gzip declares nothing, so its buffer is a guess that doubles on
-#     ERR_BUFFER_TOO_SMALL. That reacts to actual decoded output rather than a
+#   * gzip declares nothing, so its buffer is a guess that doubles while the
+#     output does not fit. That reacts to actual decoded output rather than a
 #     forged header — which defeats amplification from a *small* blob, but does
 #     NOT bound the loop: a blob that genuinely decodes large walks the buffer
 #     up one doubling at a time, unbounded. Same DoS, reached in steps.
@@ -1164,18 +1163,17 @@ fn _stor_decomp_limit(blob_len) {
     return lim;
 }
 
-# gzip_decompress into `out`, up to `cap` bytes. ⛔ Not the one-shot `gzip_decompress`: that keeps
-# sankoch's 16 MiB DECOMPRESS_MAX_OUTPUT whatever buffer it is given, so every gzip layer over
-# 16 MiB failed to unpack. Only a private setter lifts it for gzip (zlib has a public form).
-# Returns the decoded length, or a negative sankoch ERR_*.
-fn _stor_gunzip(blob, blob_len, out, cap) {
-    var ctx = gzip_dec_init(out, cap);
-    if (ctx == 0) { return 0 - 2; }
-    _deflate_dec_set_out_max(load64(ctx), cap);
-    var wrote = gzip_dec_write(ctx, blob, blob_len);
-    var n = gzip_dec_finish(ctx);
-    if (wrote < 0) { return wrote; }
-    return n;
+# Both codecs decode through sankoch's `*_capped` form, with the buffer's own size as the ceiling.
+# ⛔ Not the plain `gzip_decompress` / `zstd_decompress`: those stop at sankoch's 16 MiB
+# DECOMPRESS_MAX_OUTPUT whatever buffer they are given, and most base images are over it.
+
+# 1 when `dlen` says the output did not fit the buffer, so a larger one may work. Every other
+# negative answer means the blob is bad, whatever the buffer.
+#[must_use]
+fn _stor_out_too_small(dlen) {
+    if (dlen == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { return 1; }
+    if (dlen == 0 - SANKOCH_ERR_OUTPUT_LIMIT) { return 1; }
+    return 0;
 }
 
 # Decompress a gzip'd tar `file` and extract it into `dest` (rust-old:
@@ -1184,8 +1182,8 @@ fn _stor_gunzip(blob, blob_len, out, cap) {
 # failure (gzip error → the sankoch ERR_* negative; tar error → -1).
 #
 # The decompressed size is unknown up front; we size the output buffer
-# generously (32x the compressed size, min 1 MiB) and retry doubling on
-# ERR_BUFFER_TOO_SMALL, up to _stor_decomp_limit. gzip's trailer ISIZE could
+# generously (32x the compressed size, min 1 MiB) and retry doubling while the
+# output does not fit, up to _stor_decomp_limit. gzip's trailer ISIZE could
 # size it exactly, but it is as attacker-controlled as zstd's FCS and a growth
 # loop is codec-agnostic. Hitting the ceiling returns -2: the blob decodes to
 # more than we are willing to hold, i.e. a decompression bomb.
@@ -1201,8 +1199,8 @@ fn _stor_unpack_gz_bytes(blob, blob_len, dest) {
     while (rgo == 1) {
         out = alloc(cap);
         if (out == 0) { return 0 - 2; }     # past ALLOC_MAX: the ceiling can exceed it
-        dlen = _stor_gunzip(blob, blob_len, out, cap);
-        if (dlen == (0 - 2)) {              # ERR_BUFFER_TOO_SMALL → grow + retry
+        dlen = gzip_decompress_capped(blob, blob_len, out, cap, cap);
+        if (_stor_out_too_small(dlen) == 1) {       # grow + retry
             if (cap >= limit) { return 0 - 2; }     # ceiling → decompression bomb
             cap = cap * 2;
             if (cap > limit) { cap = limit; }
@@ -1220,27 +1218,23 @@ fn _stor_unpack_gz_bytes(blob, blob_len, dest) {
 # unpack_tar_zstd — zstd::stream::Decoder + tar::Archive). Returns 0 on
 # success, negative on failure.
 #
-# Unlike gzip, `zstd_decompress` (lib/sankoch.cyr:10401) returns -1 for BOTH a
-# too-small output buffer (`:10458`) and a corrupt frame — the two are
-# indistinguishable by return code — so a grow-retry loop cannot be driven off
-# it the way _stor_unpack_gz_bytes drives off ERR_BUFFER_TOO_SMALL. We size the
-# buffer from the frame header instead (`zstd_frame_content_size`, `:10465`),
-# and only fall back to bounded grow-retry when the header omits the size
-# (fcs_flag 0 on a multi-frame input), where a corrupt blob simply costs a few
-# wasted attempts before failing.
+# A zstd frame can declare its output size, so the buffer is sized from the headers. The sum over
+# EVERY frame, because a .zst file may be several frames in a row and `zstd_frame_content_size`
+# reads only the first: a layer written that way did not fit the buffer it was given. A streaming
+# encoder leaves the size out, and then the buffer is a guess that grows, as for gzip.
 fn _stor_unpack_zstd_bytes(blob, blob_len, dest) {
     var limit = _stor_decomp_limit(blob_len);
-    var cap = zstd_frame_content_size(blob, blob_len);
+    var cap = zstd_content_size(blob, blob_len);
     if (cap > 0) {
         if (cap > limit) { return 0 - 1; }      # declared size over the ceiling
         var out1 = alloc(cap);
         if (out1 == 0) { return 0 - 1; }        # past ALLOC_MAX
-        var dlen1 = zstd_decompress(blob, blob_len, out1, cap);
+        var dlen1 = zstd_decompress_capped(blob, blob_len, out1, cap, cap);
         if (dlen1 < 0) { return dlen1; }
         return _stor_extract_tar(out1, dlen1, dest);
     }
 
-    # Frame declares no content size — grow-retry, bounded by the same ceiling.
+    # A frame declares no content size — grow-retry, bounded by the same ceiling.
     var gcap = blob_len * 32;
     if (gcap < _STOR_MIN_OUT) { gcap = _STOR_MIN_OUT; }     # >= 1 MiB
     if (gcap > limit) { gcap = limit; }
@@ -1248,9 +1242,10 @@ fn _stor_unpack_zstd_bytes(blob, blob_len, dest) {
     while (tries < 12) {
         var out = alloc(gcap);
         if (out == 0) { return 0 - 1; }         # past ALLOC_MAX
-        var dlen = zstd_decompress(blob, blob_len, out, gcap);
+        var dlen = zstd_decompress_capped(blob, blob_len, out, gcap, gcap);
         if (dlen >= 0) { return _stor_extract_tar(out, dlen, dest); }
-        if (gcap >= limit) { return 0 - 1; }    # ceiling → bomb (or a corrupt frame)
+        if (_stor_out_too_small(dlen) == 0) { return dlen; }    # a corrupt frame
+        if (gcap >= limit) { return 0 - 1; }    # ceiling → decompression bomb
         gcap = gcap * 2;
         if (gcap > limit) { gcap = limit; }
         tries = tries + 1;
@@ -1264,7 +1259,7 @@ fn _stor_unpack_zstd_bytes(blob, blob_len, dest) {
 # rust-old attempts gzip and falls back to zstd on failure. We sniff the 4-byte
 # zstd magic (28 B5 2F FD) and dispatch instead: observably identical for every
 # real input, but it avoids allocating the gzip path's 32x output buffer only to
-# have `gzip_decompress` reject the magic immediately. Anything that is not a
+# have the gzip decoder reject the magic immediately. Anything that is not a
 # zstd frame still goes down the gzip path, which fast-fails on bad magic — so
 # the "try both" behaviour is preserved where it matters.
 #
@@ -1297,12 +1292,48 @@ fn unpack_layer(blob_path, dest) {
     return 0 - 1;
 }
 
+# 1 when the store holds the layer at `layer_dir` whole.
+#
+# The marker sits BESIDE the layer, never in it. A layer's tree is the image's, so a marker inside
+# could be a planted symlink (writing it would follow the link) or a planted file that certifies a
+# half-finished unpack.
+#[must_use]
+fn _stor_layer_is_whole(layer_dir, marker) {
+    if (file_exists(layer_dir) == 0) { return 0; }
+    return file_exists(marker);
+}
+
+# Unpack the blob `hex` of the store at `root` to `layer_dir` and mark it whole. Returns 1, or 0 for
+# a missing blob or a failed unpack. The caller holds the layer's lock.
+fn _stor_unpack_to_store(root, hex, layer_dir, marker) {
+    # Start clean: a partial unpack, or a layer from before the marker moved. A marker whose layer
+    # has gone goes too, or it would vouch for this one before it is whole.
+    xunlink(marker);
+    _stor_remove_dir_all(layer_dir);
+    _stor_mkdir_p(layer_dir);
+
+    # Blob must exist at blobs/sha256/<hex>.
+    var blob_path = _stor_cat2(_stor_cat2(root, "/blobs/sha256/"), hex);
+    if (file_exists(blob_path) == 0) { return 0; }  # rust-old: LayerUnpack("blob not found …")
+
+    sakshi_info("unpacking layer", strlen("unpacking layer"));
+    if (unpack_layer(blob_path, layer_dir) != 0) { return 0; }
+
+    # An empty file. A layer that cannot be marked is not one to use: the next process would take it
+    # for a partial unpack, and clear it away under this container.
+    if (file_write_all(marker, "", 0) < 0) { return 0; }
+    return 1;
+}
+
 # Unpack all image layers to the store's `layers/` directory (rust-old:
 # prepare_layers). `store` is an ImageStore* (image.cyr); `layers` is a vec
 # of Layer* ordered bottom-to-top. Returns an ordered vec of layer-dir cstrs
 # (bottom first). Layers already unpacked are skipped (dedup by a `.unpacked`
 # marker). Returns 0 on failure (a missing blob, or an unpack error) — caller
 # reports via stiva_err_print(STIVA_ERR_LAYER_UNPACK, detail).
+#
+# Each layer is unpacked under a lock of its own. Two first runs of one image used to clear away and
+# rewrite each other's half-written layer, so a container could start on part of its image.
 fn prepare_layers(store, layers) {
     var layer_dirs = vec_new();
     var root = image_store_root(store);
@@ -1310,48 +1341,24 @@ fn prepare_layers(store, layers) {
     var n = vec_len(layers);
     var i = 0;
     while (i < n) {
-        var layer = vec_get(layers, i);
-        # Layer is defined in image.cyr (struct Layer { digest; size_bytes;
-        # media_type }); digest is field 0. Read it by raw offset so this
-        # module parses standalone (no cross-module struct type annotation).
-        var digest = load64(layer);
-        var hex = digest_hex(digest);              # strip "sha256:" prefix
+        var hex = digest_hex(_layer_digest(vec_get(layers, i)));   # strip "sha256:" prefix
         var layer_dir = _stor_join(layers_base, hex);
-        # The marker sits BESIDE the layer, never in it. A layer's tree is the image's, so a
-        # marker inside could be a planted symlink (the write below would follow it) or a
-        # planted file that certifies a half-finished unpack.
         var marker = _stor_cat2(layer_dir, ".unpacked");
-
-        # Dedup: already-unpacked layers are skipped.
-        if (file_exists(layer_dir) == 1) {
-            if (file_exists(marker) == 1) {
-                sakshi_info("layer already unpacked, skipping", strlen("layer already unpacked, skipping"));
-                vec_push(layer_dirs, layer_dir);
-                i = i + 1;
-                continue;
-            }
-        }
-
-        # No marker: a partial unpack, or a layer from before the marker moved. Start clean.
-        _stor_remove_dir_all(layer_dir);
-        _stor_mkdir_p(layer_dir);
-
-        # Blob must exist at blobs/sha256/<hex>.
-        var blob_base = _stor_cat2(root, "/blobs/sha256/");
-        var blob_path = _stor_cat2(blob_base, hex);
-        if (file_exists(blob_path) == 0) {
-            return 0;                               # rust-old: LayerUnpack("blob not found …")
-        }
-
-        sakshi_info("unpacking layer", strlen("unpacking layer"));
-        var rc = unpack_layer(blob_path, layer_dir);
-        if (rc != 0) { return 0; }
-
-        # Mark as unpacked so we skip next time (write empty file).
-        file_write_all(marker, "", 0);
-
-        vec_push(layer_dirs, layer_dir);
         i = i + 1;
+
+        # A whole layer is never written again, so it needs no lock.
+        if (_stor_layer_is_whole(layer_dir, marker) == 1) {
+            sakshi_info("layer already unpacked, skipping", strlen("layer already unpacked, skipping"));
+            vec_push(layer_dirs, layer_dir);
+            continue;
+        }
+        var lock = _img_lock(_stor_cat2(layer_dir, ".lock"), LOCK_EX);
+        # Asked again: whoever held the lock may have unpacked it.
+        var whole = _stor_layer_is_whole(layer_dir, marker);
+        if (whole == 0) { whole = _stor_unpack_to_store(root, hex, layer_dir, marker); }
+        _img_unlock(lock);
+        if (whole == 0) { return 0; }
+        vec_push(layer_dirs, layer_dir);
     }
     return layer_dirs;
 }
@@ -1936,15 +1943,11 @@ fn _tar_fill_header(hdr, name, mode, uid, gid, size, typeflag, linkname) {
 # ⚠ It sat behind a comment asserting it "cannot be fixed correctly here —
 # the cyrius stdlib exposes neither a `sys_lchown` wrapper nor a
 # `SYS_LCHOWN`/`SYS_FCHOWNAT` per-arch constant". That was FALSE, and false at
-# the pin in force when it was written: `sys_fchownat` is at
-# `lib/syscalls_x86_64_linux.cyr:393` and `lib/syscalls_aarch64_linux.cyr:611`,
-# `SYS_FCHOWNAT` at `:116` / `:109`, `AT_FDCWD` and `AT_SYMLINK_NOFOLLOW` at
-# `lib/syscalls_linux_common.cyr:38`/`:41` and `:61`/`:68` with per-platform
-# values. The stdlib's own header (`syscalls_x86_64_linux.cyr:381`) documents
-# this exact use: "with AT_FDCWD + AT_SYMLINK_NOFOLLOW it gives lchown
-# semantics". Nobody re-checked after the claim was typed — the same failure
-# mode that produced eight false "blocked" labels on the v3.1.0 roadmap. If you
-# are about to write "cannot", grep for the symbol first.
+# the pin in force when it was written: `sys_fchownat`, `SYS_FCHOWNAT`,
+# `AT_FDCWD` and `AT_SYMLINK_NOFOLLOW` were all there, with per-platform
+# values. Nobody re-checked after the claim was typed — the same failure mode
+# that produced eight false "blocked" labels on the v3.1.0 roadmap. If you are
+# about to write "cannot", grep for the symbol first.
 #[inline]
 fn _stor_lchown(path, uid, gid) {
     return sys_fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW);

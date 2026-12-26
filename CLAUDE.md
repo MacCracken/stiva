@@ -6,8 +6,8 @@
 
 - **Type**: Crate with library + CLI binary (`stiva`)
 - **License**: GPL-3.0-or-later
-- **Toolchain**: Cyrius, pin **6.7.18** (the Rust oracle at `rust-old/` targeted MSRV 1.89)
-- **Version**: SemVer, currently 3.2.0
+- **Toolchain**: Cyrius, pin **6.7.24** (the Rust oracle at `rust-old/` targeted MSRV 1.89)
+- **Version**: SemVer, currently 3.2.1
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
 - **Standards**: [First-Party Standards](https://github.com/MacCracken/agnosticos/blob/main/docs/development/applications/first-party-standards.md)
@@ -19,11 +19,11 @@ Stiva was ported from Rust to the **Cyrius** language (AGNOS ecosystem port patt
 All 16 Rust modules → **27** Cyrius `src/*.cyr` domain modules (incl. the net-new
 `imagelayout.cyr` and `cron.cyr`) + `lib.cyr` (aggregation header) and `main.cyr`
 (entry + CLI). The CLI registers **36 verbs, 33 live**: `checkpoint` and `restore` print
-"not yet wired" (they need CRIU, roadmap v3.4.1), and `restart` cannot succeed (v3.2.1).
+"not yet wired" (they need CRIU, roadmap v3.4.1), and `restart` cannot succeed (v3.2.2).
 
-**2892 tests** across the `.tcyr` files (stiva 667 · runpath 902 · registry 444 ·
-store 387 · mgmt 354 · convert 138; run via `cyrius test tests/`), **164** CLI smoke
-assertions (`./scripts/cli-smoke.sh`), 16 benchmarks, `dist/stiva.cyr` built, pin **6.7.18**.
+**3518 tests** across the `.tcyr` files (stiva 761 · runpath 1151 · registry 486 ·
+store 515 · mgmt 467 · convert 138; run via `cyrius test tests/`), **256** CLI smoke
+assertions (`./scripts/cli-smoke.sh`), 16 benchmarks, `dist/stiva.cyr` built, pin **6.7.24**.
 
 **Every roadmap group A–K is complete.** In release order: group A = the OCI
 image-layout + transfer surface (v3.0.1–v3.0.4) · §G output scanning + `convert compose`
@@ -63,28 +63,14 @@ all EXIST.
 surface, `cron.cyr`, whiteouts and `diff` are **net-new**, so the OCI **image-spec** (not
 rust-old) is their oracle.
 
-> ⚠️ **cycc struct-id miscompile — last verified live at 6.4.78; NOT re-verified at the
-> current 6.7.18 pin. Assume live.** The suite is green at 6.7.18 with the workarounds in
-> place, which this bug has already demonstrated is not evidence of anything. The struct-id
-> **20/21 ↔ SIMD f64v2/f64v4 sentinel collision** makes typed field access
-> (`var x: T = p; x.field`) read
-> **garbage — usually silently**, sometimes segfault. It is **per-function** *and*
-> **per-compilation-unit**.
->
-> Full write-up, including the 2026-07-24 worked example of a probe that certified the bug
-> fixed hours before it silently corrupted a registry cache key:
-> **`docs/architecture/001-cycc-struct-id-miscompile.md`**. Read it before touching
-> `Image` / `Layer` / `Platform` field access or "cleaning up" a raw-offset accessor.
->
-> The short version for day-to-day work:
-> - The raw-offset accessors (`_img_id` / `_img_layers` / `_img_manifest_digest` /
->   `_layer_digest`, and the `load64(p + N)` reads in `scan_output`,
->   `container_manager_start`, `_fleet_select_and_reserve`, and the accel branch of
->   `node_matches_constraints`) are **deliberate**. Leave them.
-> - *New* code touching these structs is free to use `x.field` — §B, §C and later work do,
->   and are green.
-> - **Do not attempt retirement without a test that would fail on a silent wrong value**, not
->   just one that survives a segfault. That is what fooled the 6.4.76 and 6.4.77 attempts.
+> **The cycc struct-id miscompile is fixed, and its workarounds are gone (3.2.1).** Typed field
+> access (`var x: T = p; x.field`) once read garbage in silence, per function and per compilation
+> unit, so hot paths read fields by raw offset. `tests/field_layout.cyr` and
+> `tests/field_layout_run.cyr`, included by each test unit that has the structs, compare typed reads
+> with words placed by offset: add a struct there when a wrong read of it would be silent.
+> `src/agent.cyr` alone still reads one by offset, so that it names no other file's type. What
+> happened, and why a green probe proved nothing:
+> `docs/architecture/001-cycc-struct-id-miscompile.md`.
 
 - **The Rust crate is frozen at `rust-old/`** — it is the **parity oracle**. The
   bar for every ported module is "matches what the Rust did." Do NOT edit it.
@@ -117,15 +103,15 @@ rust-old) is their oracle.
 
 | Crate | Role |
 |-------|------|
-| kavach | Sandbox isolation (seccomp, Landlock, namespaces, gVisor, Firecracker, WASM) — pin **3.14.5** |
-| majra | Job queue, heartbeat FSM, pub/sub — pin **2.13.0** |
-| nein | nftables firewall, NAT, port mapping — pin **1.9.1** |
-| bote-core | MCP core service (JSON-RPC 2.0, tool registry, structured output) — pin **3.8.15** |
-| cmdit | CLI parsing, verb introspection, shell completions — pin **1.5.0** |
-| samay | Cron expression parsing + scheduling (the `cron` module) — pin **1.5.1** |
-| ai-hwaccel | Accelerator inventory + placement profiles — pin **2.5.6** |
-| sakshi · libro | Structured logging · docs tooling — pins **2.5.10** / **2.11.3** |
-| sigil | Full crypto bundle (SHA-256/HMAC for image digests + the AGNOS bundles' crypto) — pin **3.13.15** |
+| kavach | Sandbox isolation (seccomp, Landlock, namespaces, gVisor, Firecracker, WASM) — pin **3.14.10** |
+| majra | Job queue, heartbeat FSM, pub/sub — pin **2.13.1** |
+| nein | nftables firewall, NAT, port mapping — pin **1.9.4** |
+| bote-core | MCP core service (JSON-RPC 2.0, tool registry, structured output) — pin **3.9.0** |
+| cmdit | CLI parsing, verb introspection, shell completions — pin **1.5.3** |
+| samay | Cron expression parsing + scheduling (the `cron` module) — pin **1.5.2** |
+| ai-hwaccel | Accelerator inventory + placement profiles — pin **2.5.7** |
+| sakshi · libro | Structured logging · docs tooling — pins **2.7.1** / **2.15.0** |
+| sigil | Full crypto bundle (SHA-256/HMAC for image digests + the AGNOS bundles' crypto) — pin **3.14.9** |
 
 All AGNOS deps are consumed as Cyrius `dist/*.cyr` bundles, wired in `cyrius.cyml`
 `[deps.*]` **by git tag**.
@@ -241,10 +227,11 @@ Stiva uses these kavach features — keep them wired:
   `sandbox_exec_set_ext_policy` with `_rt_warn_policy`: findings warn and secrets redact, and a
   container's own `scan_policy` stands. `logs --scan` keeps the blocking default. `run -d` is not scanned
 - **User namespaces** — rootless containers (UID/GID mapping)
-- **NO_NEW_PRIVS** — on every path. The OCI backend, the default foreground path, gets it and the
-  seccomp filter from kavach's `oci_generate_spec` since 3.14.4, and a bounded capability set and a
-  masked `/proc` since 3.14.5. ⛔ `exec` has no filter, and `run -d` and the process backend hold every
-  capability in a user namespace (`SECURITY.md`)
+- **NO_NEW_PRIVS** — on every path. `run` and `run -d` get a seccomp filter and a bounded capability
+  set on both backends, and the OCI backend, the default, a PID namespace and a masked `/proc`. ⛔ `exec`
+  has no filter and holds every capability in the container's user namespace (`SECURITY.md`)
+- **Backends register themselves on first use** — `build_sandbox` calls `kavach_init` if nothing has,
+  so a command that starts no container does not pay for its scanner's tables
 - **FD cleanup** — `_stor_cloexec_fds` marks every fd above stderr close-on-exec before a payload
   starts (CVE-2024-21626 mitigation). kavach's own sweep stops at 1024
 
@@ -326,7 +313,7 @@ exist yet", copied verbatim, false since 2026-04. Port the behaviour; re-derive 
 ### Key Principles
 
 - **Never skip benchmarks.** Numbers don't lie. The CSV history is the proof.
-- **Tests + benchmarks are the way.** 2892 Cyrius tests across `tests/*.tcyr`. Keep adding — mirror the rust-old `#[cfg(test)]` cases (group A is net-new, so its tests match the OCI spec + real round-trips).
+- **Tests + benchmarks are the way.** 3518 Cyrius tests across `tests/*.tcyr`. Keep adding — mirror the rust-old `#[cfg(test)]` cases (group A is net-new, so its tests match the OCI spec + real round-trips).
 - **Own the stack.** If an AGNOS crate wraps an external lib, depend on the AGNOS crate.
 - **No magic.** Every operation is measurable, auditable, traceable.
 - **`#[non_exhaustive]`** on all public enums.
@@ -361,8 +348,8 @@ docs/ (when earned):
 
 ## Testing
 
-**2892 Cyrius tests** across `tests/*.tcyr` (stiva 667 · runpath 902 · registry 444 ·
-store 387 · mgmt 354 · convert 138), each mirroring the matching rust-old `#[cfg(test)]`
+**3518 Cyrius tests** across `tests/*.tcyr` (stiva 761 · runpath 1151 · registry 486 ·
+store 515 · mgmt 467 · convert 138), each mirroring the matching rust-old `#[cfg(test)]`
 cases where one exists. The suite is split across files because a monolith hits the cycc
 identifier-dedup cap — split by **include set**, not by test count.
 
@@ -372,8 +359,8 @@ across a library boundary, which neither suite tested. `env` shipped broken thro
 tests for exactly this reason. When a value crosses into kavach, assert on what the payload
 observes — see **Blocks and claims** above.
 
-⚠ **A test's `/tmp` paths are fixed**, so two `cyrius test` runs at once interfere. Do not run a suite
-while a mutation pass runs in a copy of the tree.
+**A test writes under its unit's own `/tmp/stiva-test-<pid>-<n>`** (`_tp("…")`, `tests/scratch.cyr`), which
+the unit removes. Never name a fixed `/tmp` path in a test: two `cyrius test` runs at once would meet there.
 
 ⚠ **An image is untrusted input, and `alloc` never frees.** Its config and rootfs choose how much work
 stiva does, so a loop over either needs a bound, and allocating in one is how a 40 KB `PATH` once cost
@@ -386,7 +373,7 @@ whole document, and several callers read that 0 as an empty store (`container.cy
 fresh", `cron.cyr` "treating the schedule as empty"). A writer whose keys come from data must
 iterate a hashmap or de-duplicate first, as `_il_kv_obj` does, and its test must parse what it wrote.
 
-`src/main.cyr` is covered separately by `./scripts/cli-smoke.sh` (**164** assertions
+`src/main.cyr` is covered separately by `./scripts/cli-smoke.sh` (**256** assertions
 against the built binary, run in CI on the default and `--dce` binaries) — the `.tcyr` files
 cannot include `main.cyr`.
 

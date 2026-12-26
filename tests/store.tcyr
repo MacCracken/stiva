@@ -17,6 +17,9 @@ include "src/image.cyr"
 include "src/registry.cyr"
 include "src/storage.cyr"
 include "src/imagelayout.cyr"
+include "tests/scratch.cyr"
+include "tests/field_layout.cyr"
+include "tests/at_once.cyr"
 
 # ── imagelayout.cyr (OCI image-layout — net-new; OCI image-spec is the oracle) ──
 fn _test_oci_config_object_minimal() {
@@ -157,7 +160,7 @@ fn _test_il_parse_full_ref() {
 # foreign-arch image from a docker/oci archive keeps its arch), else host.
 fn _test_platform_passthrough() {
     test_group("platform_passthrough");
-    var root = "/tmp/stiva_plat";
+    var root = _tp("stiva_plat");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     var cfg = "{\"architecture\":\"arm64\",\"os\":\"linux\",\"config\":{},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:7800000000000000000000000000000000000000000000000000000000000000\"]}}";   #skip-lint
@@ -183,20 +186,20 @@ fn _test_platform_passthrough() {
 # id + reference.
 fn _test_oci_archive_save_load() {
     test_group("oci_archive_save_load");
-    var ra = "/tmp/stiva_arc_a";
-    var rb = "/tmp/stiva_arc_b";
+    var ra = _tp("stiva_arc_a");
+    var rb = _tp("stiva_arc_b");
     _stor_remove_dir_all(ra);
     _stor_remove_dir_all(rb);
     var sa = image_store_new(ra);
 
     var content = "archive-roundtrip-rootfs";
-    file_write_all("/tmp/stiva_arc.tar", content, strlen(content));
-    var img = image_import(sa, "/tmp/stiva_arc.tar", "arc", "v1");
+    file_write_all(_tp("stiva_arc.tar"), content, strlen(content));
+    var img = image_import(sa, _tp("stiva_arc.tar"), "arc", "v1");
     assert_eq(img != 0, 1, "import ok");
     var origid = _img_id(img);
     var origmd = _img_manifest_digest(img);
 
-    var arc = "/tmp/stiva_arc.oci.tar";
+    var arc = _tp("stiva_arc.oci.tar");
     xunlink(arc);
     assert_eq(image_store_save_archive(sa, "local/arc:v1", arc), 1, "save ok");
     assert_eq(file_exists(arc), 1, "archive file written");
@@ -216,9 +219,9 @@ fn _test_oci_archive_save_load() {
     assert_eq(image_store_has_blob(sb, origmd), 1, "manifest blob transferred");
 
     # save a nonexistent image → 0; load a non-oci tar → negative.
-    assert_eq(image_store_save_archive(sa, "nope:latest", "/tmp/stiva_arc_none.tar"), 0, "save missing -> 0");
-    file_write_all("/tmp/stiva_arc_bad.tar", "not really a tar", 16);
-    assert_eq(image_store_load_archive(sb, "/tmp/stiva_arc_bad.tar") < 0, 1, "load non-archive -> negative");
+    assert_eq(image_store_save_archive(sa, "nope:latest", _tp("stiva_arc_none.tar")), 0, "save missing -> 0");
+    file_write_all(_tp("stiva_arc_bad.tar"), "not really a tar", 16);
+    assert_eq(image_store_load_archive(sb, _tp("stiva_arc_bad.tar")) < 0, 1, "load non-archive -> negative");
     return 0;
 }
 
@@ -283,7 +286,7 @@ fn _test_credential_store_json_round_trip() {
 # internal path-parameterized helpers to avoid clobbering the user's file).
 fn _test_credential_store_save_load() {
     test_group("credential_store_save_load");
-    var path = "/tmp/stiva_cred_test/credentials.json";
+    var path = _tp("stiva_cred_test/credentials.json");
     xunlink(path);
     var store = credential_store_new();
     credential_store_set(store, "docker.io", "alice", "pw");
@@ -294,7 +297,7 @@ fn _test_credential_store_save_load() {
     assert(c != 0, "loaded cred present");
     assert_eq(streq(c.username, "alice"), 1, "loaded username");
     # Missing file → empty (non-zero) store, not an error.
-    var empty = _credential_store_load_from("/tmp/stiva_cred_test/nope.json");
+    var empty = _credential_store_load_from(_tp("stiva_cred_test/nope.json"));
     assert(empty != 0, "missing -> empty store non-zero");
     assert_eq(credential_store_get(empty, "docker.io"), 0, "empty has nothing");
     return 0;
@@ -313,17 +316,17 @@ fn _test_credential_store_default_path() {
 # error, not a lenient empty/partial store. A valid empty store is accepted.
 fn _test_credential_store_load_malformed() {
     test_group("credential_store_load_malformed");
-    var dir = "/tmp/stiva_cred_bad";
+    var dir = _tp("stiva_cred_bad");
     sys_mkdir(dir, 0x1ED);
-    var p1 = "/tmp/stiva_cred_bad/no_registries.json";
+    var p1 = _tp("stiva_cred_bad/no_registries.json");
     var j1 = "{}";
     file_write_all(p1, j1, strlen(j1));
     assert_eq(_credential_store_load_from(p1), 0, "{} missing registries -> 0");
-    var p2 = "/tmp/stiva_cred_bad/no_pw.json";
+    var p2 = _tp("stiva_cred_bad/no_pw.json");
     var j2 = "{\"registries\":{\"docker.io\":{\"username\":\"u\"}}}";
     file_write_all(p2, j2, strlen(j2));
     assert_eq(_credential_store_load_from(p2), 0, "missing password -> 0");
-    var p3 = "/tmp/stiva_cred_bad/empty.json";
+    var p3 = _tp("stiva_cred_bad/empty.json");
     var j3 = "{\"registries\":{}}";
     file_write_all(p3, j3, strlen(j3));
     var s = _credential_store_load_from(p3);
@@ -395,7 +398,7 @@ fn _test_parse_volume_empty_string() {
 fn _test_setup_overlay_no_layers() {
     test_group("setup_overlay_no_layers");
     var empty = vec_new();
-    assert_eq(setup_overlay(empty, "/tmp/stiva-storage-test"), 0, "no layers is null");
+    assert_eq(setup_overlay(empty, _tp("stiva-storage-test")), 0, "no layers is null");
     return 0;
 }
 
@@ -415,7 +418,7 @@ fn _test_overlay_paths_fields() {
 fn _test_mount_volumes_empty() {
     test_group("mount_volumes_empty");
     var specs = vec_new();
-    var mounts = mount_volumes(specs, "/tmp/stiva-storage-test");
+    var mounts = mount_volumes(specs, _tp("stiva-storage-test"));
     assert(mounts != 0, "non-null");
     assert_eq(vec_len(mounts), 0, "empty");
     return 0;
@@ -610,7 +613,7 @@ fn _test_stor_parse_octal() {
 # End-to-end: gzip a hand-built USTAR archive, unpack_layer it, read back.
 fn _test_unpack_layer_gz_roundtrip() {
     test_group("unpack_layer_gz_roundtrip");
-    var dir = "/tmp/stiva-unpack-test";
+    var dir = _tp("stiva-unpack-test");
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/layer.tar.gz");
     var dest = _stor_cat2(dir, "/unpacked");
@@ -638,17 +641,12 @@ fn _test_unpack_layer_gz_roundtrip() {
 }
 
 # ── Multi-megabyte layers (regression) ──────────────────────────────────────
-# sankoch's BATCH `gzip_compress` splits input into 1 MiB DEFLATE blocks and
-# resumes each next block at the chunk boundary — but the per-block encoder has
-# already run PAST it whenever an LZ77 match straddles the boundary, so up to
-# LZ77_MAX_MATCH (258) bytes get emitted TWICE. The stream then decodes long
-# and its CRC-32 fails (GNU gunzip rejects it identically), so `unpack_layer`
-# returned -1 for every layer whose uncompressed tar exceeded ~1 MiB — i.e.
-# every real base image — leaving the layer dir created but EMPTY.
-# `_stor_gzip_compress` (storage.cyr) uses the streaming encoder instead, which
-# carries the overshoot forward correctly. All three tests below are sized to
-# cross the 1 MiB boundary at least twice, so a single-boundary escape cannot
-# slip through.
+# Until sankoch 2.7.6 its batch `gzip_compress` emitted up to 258 bytes twice at every 1 MiB
+# boundary. The stream then decoded long and its CRC-32 failed, so `unpack_layer` returned -1 for
+# every layer whose uncompressed tar exceeded ~1 MiB — i.e. every real base image — leaving the
+# layer dir created but EMPTY. `_stor_gzip_compress` (storage.cyr) uses the streaming encoder. All
+# three tests below are sized to cross the 1 MiB boundary at least twice, so a single-boundary
+# escape cannot slip through.
 
 # The codec in isolation: 2.5 MiB in, 2.5 MiB out, byte-exact.
 fn _test_gzip_compress_multi_mb_roundtrip() {
@@ -676,7 +674,7 @@ fn _test_gzip_compress_multi_mb_roundtrip() {
 # unpack_layer on a 2.5 MiB layer blob: succeeds, and every file is byte-exact.
 fn _test_unpack_layer_multi_mb() {
     test_group("unpack_layer_multi_mb");
-    var dir = "/tmp/stiva-unpack-bigtar";
+    var dir = _tp("stiva-unpack-bigtar");
     _stor_remove_dir_all(dir);
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/layer.tar.gz");
@@ -719,7 +717,7 @@ fn _test_unpack_layer_multi_mb() {
 # also pins the imagelayout.cyr compress call site.
 fn _test_image_import_multi_mb() {
     test_group("image_import_multi_mb");
-    var root = "/tmp/stiva-import-bigtar";
+    var root = _tp("stiva-import-bigtar");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     assert(store != 0, "store created");
@@ -728,7 +726,7 @@ fn _test_image_import_multi_mb() {
     var fsize = 524288;                    # 2 MiB of payload
     var tar = alloc(nfiles * (fsize + 512) + 1024);
     var tlen = _t_build_multi_tar(tar, nfiles, fsize);
-    var tpath = "/tmp/stiva-import-bigtar.tar";
+    var tpath = _tp("stiva-import-bigtar.tar");
     xunlink(tpath);
     file_write_all(tpath, tar, tlen);
 
@@ -768,7 +766,7 @@ fn _test_unpack_layer_missing_blob() {
 # unpack_layer on bytes that are neither gzip nor zstd fails (-1).
 fn _test_unpack_layer_not_gzip() {
     test_group("unpack_layer_not_gzip");
-    var dir = "/tmp/stiva-unpack-badgz";
+    var dir = _tp("stiva-unpack-badgz");
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/bad.tar.gz");
     file_write_all(blob, "this is not gzip", 16);
@@ -781,7 +779,7 @@ fn _test_unpack_layer_not_gzip() {
 # magic (28 B5 2F FD). sankoch shipped zstd decode in 2.5.0.
 fn _test_unpack_layer_zstd_roundtrip() {
     test_group("unpack_layer_zstd_roundtrip");
-    var dir = "/tmp/stiva-unpack-zstd";
+    var dir = _tp("stiva-unpack-zstd");
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/layer.tar.zst");
     var dest = _stor_cat2(dir, "/unpacked");
@@ -815,7 +813,7 @@ fn _test_unpack_layer_zstd_roundtrip() {
 # not hang in the grow-retry loop or extract garbage.
 fn _test_unpack_layer_zstd_corrupt() {
     test_group("unpack_layer_zstd_corrupt");
-    var dir = "/tmp/stiva-unpack-zstd-bad";
+    var dir = _tp("stiva-unpack-zstd-bad");
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/corrupt.tar.zst");
     var buf = alloc(32);
@@ -827,6 +825,160 @@ fn _test_unpack_layer_zstd_corrupt() {
     return 0;
 }
 
+# A zstd block header at `out + pos` (RFC 8878, section 3.1.1.2): last-block flag, type (0 raw,
+# 1 RLE, 3 reserved) and size in 24 bits, low byte first. Returns the position after it.
+fn _t_zstd_block(out, pos, last, type, size) {
+    var h = last + type * 2 + size * 8;
+    store8(out + pos, h & 255);
+    store8(out + pos + 1, (h >> 8) & 255);
+    store8(out + pos + 2, (h >> 16) & 255);
+    return pos + 3;
+}
+
+# A frame that declares no content size, as a streaming encoder writes it: magic, a descriptor of 0,
+# and an 8 MiB window. Its content is a tar of one file, "bin/f0": `raw` bytes in a raw block, then
+# `runs` runs of 128 KiB of 'z'. A last block of type `last_type`. Returns the blob's length.
+fn _t_zstd_stream_frame(out, raw, runs, last_type) {
+    var i = 0;
+    store32(out, 0xFD2FB528);
+    store8(out + 4, 0);
+    store8(out + 5, 0x68);
+    var pos = _t_zstd_block(out, 6, 0, 0, 512 + raw);
+    memset(out + pos, 0, 512);
+    memcpy(out + pos, "bin/f0", 6);
+    _t_write_octal(out + pos + 100, 7, 493);
+    _t_write_octal(out + pos + 124, 11, raw + runs * 131072);
+    store8(out + pos + 156, 48);
+    _t_seal(out + pos);
+    pos = pos + 512;
+    while (i < raw) { store8(out + pos + i, 97 + i % 26); i = i + 1; }
+    pos = pos + raw;
+    i = 0;
+    while (i < runs) {
+        pos = _t_zstd_block(out, pos, 0, 1, 131072);
+        store8(out + pos, 122);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    pos = _t_zstd_block(out, pos, 1, last_type, 1024);
+    store8(out + pos, 0);
+    return pos + 1;
+}
+
+# With no declared size the buffer is a guess. It has to grow while the output does not fit, and
+# only then.
+fn _test_unpack_layer_zstd_no_declared_size() {
+    test_group("unpack_layer_zstd_no_declared_size");
+    var blob = alloc(8192);
+    var n = _t_zstd_stream_frame(blob, 3584, 16, 1);
+    assert_eq(zstd_content_size(blob, n), 0 - 1, "no size declared");
+    assert(n * 32 < _STOR_MIN_OUT, "so the first buffer is the 1 MiB floor");
+    var dir = _t_fresh_dir(_tp("stiva-unpack-zstd-stream"));
+    assert_eq(_stor_unpack_zstd_bytes(blob, n, dir), 0, "2 MiB unpack after growing");
+    var c = alloc(8);
+    var got = _stor_read_file(_stor_cat2(dir, "/bin/f0"), c);
+    assert_eq(load64(c), 3584 + 2097152, "every byte of it");
+    if (got == 0) { return 0; }
+    assert_eq(load8(got + 3583), 97 + 3583 % 26, "the raw part");
+    assert_eq(load8(got + 3584), 122, "and the runs");
+
+    # The same frame ending in a reserved block type is corrupt whatever the buffer.
+    n = _t_zstd_stream_frame(blob, 3584, 1, 3);
+    var held = alloc_used();
+    assert(_stor_unpack_zstd_bytes(blob, n, dir) < 0, "a corrupt frame is refused");
+    assert(alloc_used() - held < 1048576 + 65536, "at the first attempt");
+
+    # Decodes past what the blob's length allows: 32 MiB from 4 KiB.
+    n = _t_zstd_stream_frame(blob, 3072, 256, 1);
+    assert(n * 1000 < 256 * 131072, "over the ratio");
+    held = alloc_used();
+    assert_eq(_stor_unpack_zstd_bytes(blob, n, dir), 0 - 1, "and a bomb is still a bomb");
+    assert(alloc_used() - held < 4 * _stor_decomp_limit(n), "given up at the limit");
+    return 0;
+}
+
+# A .zst file may be several frames in a row, as pzstd and `cat a.zst b.zst` write it, each with a
+# size of its own.
+fn _test_unpack_layer_zstd_two_frames() {
+    test_group("unpack_layer_zstd_two_frames");
+    var fsize = 200000;
+    var tar = alloc(fsize + 8192);
+    var tlen = _t_build_multi_tar(tar, 1, fsize);
+    var zs = alloc(fsize + 65536);
+    var first = zstd_compress(tar, 70000, zs, fsize);
+    var second = zstd_compress(tar + 70000, tlen - 70000, zs + first, fsize);
+    assert_eq(zstd_frame_content_size(zs, first + second), 70000, "the first frame's own size");
+    var dir = _t_fresh_dir(_tp("stiva-unpack-zstd-two"));
+    assert_eq(_stor_unpack_zstd_bytes(zs, first + second, dir), 0, "both frames unpack");
+    var c = alloc(8);
+    var got = _stor_read_file(_stor_cat2(dir, "/bin/f0"), c);
+    assert_eq(load64(c), fsize, "every byte of it");
+    if (got == 0) { return 0; }
+    assert_eq(memeq(got, tar + 512, fsize), 1, "in order");
+    return 0;
+}
+
+# The gzip side of the same question: a second member after one that fills the buffer exactly, and
+# blobs that are not whole.
+fn _test_unpack_layer_gz_members_and_stumps() {
+    test_group("unpack_layer_gz_members_and_stumps");
+    var fsize = 2097152;
+    var tar = alloc(fsize + 8192);
+    var tlen = _t_build_multi_tar(tar, 1, fsize);
+    # Enough that does not compress to keep the whole under the 1000:1 ratio.
+    var x = 88172645463325252;
+    var w = 512;
+    while (w < 16384) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        store64(tar + w, x);
+        w = w + 8;
+    }
+    var gz = alloc(fsize);
+    var first = _stor_gzip_compress(tar, 1048576, gz, fsize);
+    var second = _stor_gzip_compress(tar + 1048576, tlen - 1048576, gz + first, fsize - first);
+    var glen = first + second;
+    assert(glen * 32 < _STOR_MIN_OUT, "the first buffer is 1 MiB, which the first member fills");
+    var dir = _t_fresh_dir(_tp("stiva-unpack-gz-two"));
+    assert_eq(_stor_unpack_gz_bytes(gz, glen, dir), 0, "both members unpack");
+    var c = alloc(8);
+    var got = _stor_read_file(_stor_cat2(dir, "/bin/f0"), c);
+    assert_eq(load64(c), fsize, "every byte of it");
+    if (got == 0) { return 0; }
+    assert_eq(memeq(got, tar + 512, fsize), 1, "in order");
+
+    var held = alloc_used();
+    assert(_stor_unpack_gz_bytes(gz, 0, dir) < 0, "an empty blob");
+    assert(_stor_unpack_gz_bytes(gz, 1, dir) < 0, "one byte");
+    assert(_stor_unpack_gz_bytes(gz, first - 1, dir) < 0, "a member cut short");
+    assert(_stor_unpack_gz_bytes(gz, first + 5, dir) < 0, "a second member cut short");
+    assert(alloc_used() - held < 4 * (1048576 + 65536), "each refused at the first attempt");
+    return 0;
+}
+
+# A caller can put its allocations in a scope and take them all back. Nothing here may live in one.
+fn _test_lstat_buffer_survives_an_allocation_scope() {
+    test_group("lstat_buffer_survives_an_allocation_scope");
+    assert(STAT_BUFSZ <= 256, "a stat fits the buffer");
+    var ar = arena_allocator_growable(65536);
+    alloc_push(ar);
+    assert_eq(_stor_lkind("/tmp"), 16384, "first use inside the scope");
+    alloc_pop();
+    reset_via(ar);
+    alloc_push(ar);
+    var mine = alloc(4096);
+    memset(mine, 0xAB, 4096);
+    assert_eq(_stor_lkind("/tmp"), 16384, "and again after it was taken back");
+    var i = 0;
+    var changed = 0;
+    while (i < 4096) {
+        if (load8(mine + i) != 0xAB) { changed = changed + 1; }
+        i = i + 1;
+    }
+    alloc_pop();
+    assert_eq(changed, 0, "the caller's memory is its own");
+    return 0;
+}
+
 # DoS guard: a tiny blob whose frame header DECLARES an enormous
 # Frame_Content_Size must be rejected before the allocation, not honoured.
 # zstd's FCS is attacker-controlled, so this is allocation amplification.
@@ -834,7 +986,7 @@ fn _test_unpack_layer_zstd_corrupt() {
 # did_flag=0) + the 8-byte little-endian size.
 fn _test_unpack_layer_zstd_fcs_bomb() {
     test_group("unpack_layer_zstd_fcs_bomb");
-    var dir = "/tmp/stiva-unpack-zstd-bomb";
+    var dir = _tp("stiva-unpack-zstd-bomb");
     sys_mkdir(dir, 493);
 
     # 2^40 (1 TiB) — far above the 8 GiB absolute ceiling.
@@ -852,7 +1004,8 @@ fn _test_unpack_layer_zstd_fcs_bomb() {
     # ceiling, so the ratio guard is what rejects this one. The blob is padded
     # past _STOR_MIN_OUT / _STOR_MAX_RATIO (1049 bytes) on purpose: below that
     # the 1 MiB floor sets the limit and the ratio never binds, so a 13-byte
-    # blob could not isolate it. Only the 13-byte header is read.
+    # blob could not isolate it. Its body is one raw block, so the frame is whole
+    # and its declared size is taken at its word.
     var n2 = 2000;
     var buf2 = alloc(n2);
     store8(buf2, 0x28); store8(buf2 + 1, 0xB5); store8(buf2 + 2, 0x2F); store8(buf2 + 3, 0xFD);
@@ -861,11 +1014,14 @@ fn _test_unpack_layer_zstd_fcs_bomb() {
     store8(buf2 + 9, 0); store8(buf2 + 10, 0); store8(buf2 + 11, 0); store8(buf2 + 12, 0);
     var i2 = 13;
     while (i2 < n2) { store8(buf2 + i2, 0x41); i2 = i2 + 1; }
-    assert_eq(zstd_frame_content_size(buf2, n2), 536870912, "header declares 512 MiB");
+    _t_zstd_block(buf2, 13, 1, 0, n2 - 16);
+    assert_eq(zstd_content_size(buf2, n2), 536870912, "header declares 512 MiB");
     assert_eq(_stor_decomp_limit(n2), 2000000, "limit is the ratio bound, not the ceiling");
     var blob2 = _stor_cat2(dir, "/ratio.tar.zst");
     file_write_all(blob2, buf2, n2);
+    var held = alloc_used();
     assert_eq(unpack_layer(blob2, dir), 0 - 1, "1000:1 ratio exceeded -> rejected");
+    assert(alloc_used() - held < 1048576, "before a buffer was made for it");
     return 0;
 }
 
@@ -900,14 +1056,10 @@ fn _test_stor_decomp_limit() {
 # bomb would have to BE ~8 GiB. Lowering the ceiling exercises the identical
 # code path at a size a test can hold.
 #
-# The payload is 512 KiB and MUST stay under 1 MiB: sankoch 2.6.x's
-# `gzip_compress` emits a stream that decodes LONGER than its input once a
-# compressible payload passes ~1 MiB (1049000 zero bytes -> a blob zlib expands
-# to 1049195, CRC mismatch), so a larger fixture would fail on the encoder, not
-# on anything this test is about.
+# The payload is 512 KiB so that it stays under the 1 MiB floor, which the last part lowers.
 fn _test_unpack_layer_gz_bomb() {
     test_group("unpack_layer_gz_bomb");
-    var dir = "/tmp/stiva-unpack-gz-bomb";
+    var dir = _tp("stiva-unpack-gz-bomb");
     _stor_remove_dir_all(dir);
     sys_mkdir(dir, 493);
     var blob = _stor_cat2(dir, "/bomb.tar.gz");
@@ -970,8 +1122,8 @@ fn _test_unpack_layer_gz_bomb() {
 # dereferenced). uid/gid preservation needs root, so it is not asserted here.
 fn _test_tar_perms_roundtrip() {
     test_group("tar_perms_roundtrip");
-    var src = "/tmp/stiva_tarp_src";
-    var dst = "/tmp/stiva_tarp_dst";
+    var src = _tp("stiva_tarp_src");
+    var dst = _tp("stiva_tarp_dst");
     _stor_remove_dir_all(src);
     _stor_remove_dir_all(dst);
     sys_mkdir(src, 493);
@@ -987,7 +1139,7 @@ fn _test_tar_perms_roundtrip() {
     file_write_all(_stor_cat2(src, "/sub/nested.txt"), "deep", 4);
     sys_symlink("hello.txt", _stor_cat2(src, "/link"));
 
-    var tar = "/tmp/stiva_tarp.tar";
+    var tar = _tp("stiva_tarp.tar");
     assert_eq(create_tar(src, tar), 1, "create_tar ok");
 
     sys_mkdir(dst, 493);
@@ -1037,14 +1189,14 @@ fn _test_tar_extract_rejects_traversal() {
     assert_eq(_stor_target_escapes("usr/lib"), 0, "in-tree target ok");
 
     # end-to-end: an entry named "../pwned" must NOT write to dest's parent.
-    var dest = "/tmp/stiva_trav_dest";
+    var dest = _tp("stiva_trav_dest");
     _stor_remove_dir_all(dest);
     sys_mkdir(dest, 493);
-    xunlink("/tmp/pwned");                       # dest/../pwned == /tmp/pwned
+    xunlink(_tp("pwned"));                       # what dest/../pwned names
     var tar = alloc(2048);
     var tlen = _t_build_tar(tar, "../pwned", "owned", 5);
     assert_eq(_stor_extract_tar(tar, tlen, dest), 0, "extract returns ok (unsafe entry skipped)");
-    assert_eq(file_exists("/tmp/pwned"), 0, "traversal blocked — nothing written outside dest");
+    assert_eq(file_exists(_tp("pwned")), 0, "traversal blocked — nothing written outside dest");
     return 0;
 }
 
@@ -1065,8 +1217,8 @@ fn _test_tar_hardening() {
     assert_eq(_stor_parse_octal(buf, 8), 420, "octal value round-trips");
 
     # B1 long-name: a >100-byte relative path via name(100)+prefix(155) split.
-    var d = "/tmp/stiva_ln_src";
-    var dd = "/tmp/stiva_ln_dst";
+    var d = _tp("stiva_ln_src");
+    var dd = _tp("stiva_ln_dst");
     _stor_remove_dir_all(d);
     _stor_remove_dir_all(dd);
     sys_mkdir(d, 493);
@@ -1077,26 +1229,26 @@ fn _test_tar_hardening() {
     var s2 = _stor_cat2(_stor_cat2(s1, "/"), b60);
     sys_mkdir(s2, 493);
     file_write_all(_stor_cat2(s2, "/f.txt"), "deep", 4);   # rel path = 60+1+60+1+5 = 127b
-    assert_eq(create_tar(d, "/tmp/stiva_ln.tar"), 1, "create_tar with a 127-byte name ok");
+    assert_eq(create_tar(d, _tp("stiva_ln.tar")), 1, "create_tar with a 127-byte name ok");
     sys_mkdir(dd, 493);
     var lc = alloc(8);
-    var tb = _stor_read_file("/tmp/stiva_ln.tar", lc);
+    var tb = _stor_read_file(_tp("stiva_ln.tar"), lc);
     assert_eq(_stor_extract_tar(tb, load64(lc), dd), 0, "extract long-name ok");
     var deep = _stor_cat2(_stor_cat2(_stor_cat2(_stor_cat2(_stor_cat2(dd, "/"), a60), "/"), b60), "/f.txt");
     assert_eq(file_exists(deep), 1, "long-path file reconstructed from name+prefix");
 
     # B3 symlink-ancestor: an entry under a symlinked directory is NOT written through.
-    var sd = "/tmp/stiva_slnk_dst";
+    var sd = _tp("stiva_slnk_dst");
     _stor_remove_dir_all(sd);
-    _stor_remove_dir_all("/tmp/stiva_slnk_tgt");
+    _stor_remove_dir_all(_tp("stiva_slnk_tgt"));
     sys_mkdir(sd, 493);
-    sys_mkdir("/tmp/stiva_slnk_tgt", 493);
-    sys_symlink("/tmp/stiva_slnk_tgt", _stor_cat2(sd, "/evil"));   # planted symlink ancestor
-    xunlink("/tmp/stiva_slnk_tgt/pwn");
+    sys_mkdir(_tp("stiva_slnk_tgt"), 493);
+    sys_symlink(_tp("stiva_slnk_tgt"), _stor_cat2(sd, "/evil"));   # planted symlink ancestor
+    xunlink(_tp("stiva_slnk_tgt/pwn"));
     var star = alloc(2048);
     var slen = _t_build_tar(star, "evil/pwn", "owned", 5);
     assert_eq(_stor_extract_tar(star, slen, sd), 0, "extract ok");
-    assert_eq(file_exists("/tmp/stiva_slnk_tgt/pwn"), 0, "write through symlinked ancestor blocked");
+    assert_eq(file_exists(_tp("stiva_slnk_tgt/pwn")), 0, "write through symlinked ancestor blocked");
     return 0;
 }
 
@@ -1114,11 +1266,11 @@ fn _test_tar_extract_rejects_bad_size() {
     store8(buf + 128, 128);      # p[4]=0x80 → decodes with bit 63 set → negative i64
     _t_seal(buf);
     assert_eq(_stor_parse_octal(buf + 124, 12) < 0, 1, "base-256 size decodes negative");
-    var dest = "/tmp/stiva_badsz";
+    var dest = _tp("stiva_badsz");
     _stor_remove_dir_all(dest);
     sys_mkdir(dest, 493);
     assert_eq(_stor_extract_tar(buf, 1024, dest), 0 - 1, "hostile size rejected (-1)");
-    assert_eq(file_exists("/tmp/stiva_badsz/x"), 0, "nothing written for hostile size");
+    assert_eq(file_exists(_tp("stiva_badsz/x")), 0, "nothing written for hostile size");
     return 0;
 }
 
@@ -1127,8 +1279,8 @@ fn _test_tar_extract_rejects_bad_size() {
 fn _test_tar_longname() {
     test_group("tar_longname");
     var seg = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";   # 60
-    var d = "/tmp/stiva_lng_src";
-    var dd = "/tmp/stiva_lng_dst";
+    var d = _tp("stiva_lng_src");
+    var dd = _tp("stiva_lng_dst");
     _stor_remove_dir_all(d);
     _stor_remove_dir_all(dd);
     sys_mkdir(d, 493);
@@ -1144,10 +1296,10 @@ fn _test_tar_longname() {
     var longtgt = _stor_cat2(_stor_cat2(_stor_cat2("/very/long/target/", seg), "/"), seg);
     sys_symlink(longtgt, _stor_cat2(d, "/mylink"));
 
-    assert_eq(create_tar(d, "/tmp/stiva_lng.tar"), 1, "create_tar with a >255b name + >100b link");
+    assert_eq(create_tar(d, _tp("stiva_lng.tar")), 1, "create_tar with a >255b name + >100b link");
     sys_mkdir(dd, 493);
     var lc = alloc(8);
-    var tb = _stor_read_file("/tmp/stiva_lng.tar", lc);
+    var tb = _stor_read_file(_tp("stiva_lng.tar"), lc);
     assert_eq(_stor_extract_tar(tb, load64(lc), dd), 0, "extract longname/longlink ok");
     var rp = dd;
     var dep = 0;
@@ -1181,8 +1333,8 @@ fn _test_tar_longname() {
 # archive was even validated.
 fn _test_tar_no_write_through_symlink_under_readonly_dir() {
     test_group("tar_no_write_through_symlink_under_readonly_dir");
-    var canary = _t_canary("/tmp/stiva_x1_canary");
-    var dest = _t_fresh_dir("/tmp/stiva_x1");
+    var canary = _t_canary(_tp("stiva_x1_canary"));
+    var dest = _t_fresh_dir(_tp("stiva_x1"));
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "d", 53, 493, 0, 0);
     n = _t_tar_add(t, n, "d/f", 50, 511, 0, canary);
@@ -1190,8 +1342,8 @@ fn _test_tar_no_write_through_symlink_under_readonly_dir() {
     n = _t_tar_add(t, n, "d/f", 48, 438, "PWNED", 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
     assert_eq(_t_canary_intact(canary), 1, "the host file is untouched");
-    assert_eq(_stor_lkind("/tmp/stiva_x1/d/f"), 32768, "the entry is a regular file in dest");
-    assert_eq(_t_mode("/tmp/stiva_x1/d"), 365, "the directory ends up at the mode it asked for");
+    assert_eq(_stor_lkind(_tp("stiva_x1/d/f")), 32768, "the entry is a regular file in dest");
+    assert_eq(_t_mode(_tp("stiva_x1/d")), 365, "the directory ends up at the mode it asked for");
     _stor_remove_dir_all(dest);
     return 0;
 }
@@ -1200,17 +1352,17 @@ fn _test_tar_no_write_through_symlink_under_readonly_dir() {
 # how a mis-aimed probe changed the mode of a real directory outside its scratch tree.
 fn _test_tar_dir_entry_never_chmods_through_a_symlink() {
     test_group("tar_dir_entry_never_chmods_through_a_symlink");
-    var victim = _t_fresh_dir("/tmp/stiva_x2_victim");
+    var victim = _t_fresh_dir(_tp("stiva_x2_victim"));
     sys_chmod(victim, 448);
-    var dest = _t_fresh_dir("/tmp/stiva_x2");
+    var dest = _t_fresh_dir(_tp("stiva_x2"));
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "x", 50, 511, 0, victim);
     n = _t_tar_add(t, n, "x", 53, 511, 0, 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
     assert_eq(_t_mode(victim), 448, "the symlink's target keeps its mode");
-    assert_eq(_stor_lkind("/tmp/stiva_x2/x"), 16384, "the name is a real directory now");
-    var f = _t_canary("/tmp/stiva_x2_canary");
-    var dest2 = _t_fresh_dir("/tmp/stiva_x2b");
+    assert_eq(_stor_lkind(_tp("stiva_x2/x")), 16384, "the name is a real directory now");
+    var f = _t_canary(_tp("stiva_x2_canary"));
+    var dest2 = _t_fresh_dir(_tp("stiva_x2b"));
     var t2 = alloc(8192);
     var m = _t_tar_add(t2, 0, "y", 50, 511, 0, f);
     m = _t_tar_add(t2, m, "y/", 53, 511, 0, 0);
@@ -1228,13 +1380,13 @@ fn _test_tar_root_entry_leaves_dest_alone() {
     assert_eq(_stor_name_is_root(".//."), 1, ".//. is the root");
     assert_eq(_stor_name_is_root("./a"), 0, "./a is not");
     assert_eq(_stor_name_is_root(".a"), 0, ".a is not");
-    var dest = _t_fresh_dir("/tmp/stiva_x3");
+    var dest = _t_fresh_dir(_tp("stiva_x3"));
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "./", 53, 365, 0, 0);
     n = _t_tar_add(t, n, "./f", 48, 420, "ok", 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
     assert_eq(_t_mode(dest), 493, "dest keeps its own mode");
-    assert_eq(file_exists("/tmp/stiva_x3/f"), 1, "the entry after it landed");
+    assert_eq(file_exists(_tp("stiva_x3/f")), 1, "the entry after it landed");
     return 0;
 }
 
@@ -1242,14 +1394,14 @@ fn _test_tar_root_entry_leaves_dest_alone() {
 # real image needs when stiva is not root. The tree must also still be removable.
 fn _test_tar_readonly_dir_takes_its_entries() {
     test_group("tar_readonly_dir_takes_its_entries");
-    var dest = _t_fresh_dir("/tmp/stiva_x4");
+    var dest = _t_fresh_dir(_tp("stiva_x4"));
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "ro", 53, 365, 0, 0);
     n = _t_tar_add(t, n, "ro/sub", 53, 0, 0, 0);
     n = _t_tar_add(t, n, "ro/f", 48, 420, "data", 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
-    assert_eq(file_exists("/tmp/stiva_x4/ro/f"), 1, "the file under it landed");
-    assert_eq(_t_mode("/tmp/stiva_x4/ro"), 365, "the directory is read-only afterwards");
+    assert_eq(file_exists(_tp("stiva_x4/ro/f")), 1, "the file under it landed");
+    assert_eq(_t_mode(_tp("stiva_x4/ro")), 365, "the directory is read-only afterwards");
     _stor_remove_dir_all(dest);
     assert_eq(file_exists(dest), 0, "a read-only tree can still be removed");
     return 0;
@@ -1258,8 +1410,8 @@ fn _test_tar_readonly_dir_takes_its_entries() {
 # Hard links used to be skipped, so every file an image stored as one was missing from its rootfs.
 fn _test_tar_hard_links() {
     test_group("tar_hard_links");
-    var canary = _t_canary("/tmp/stiva_x5_canary");
-    var dest = _t_fresh_dir("/tmp/stiva_x5");
+    var canary = _t_canary(_tp("stiva_x5_canary"));
+    var dest = _t_fresh_dir(_tp("stiva_x5"));
     var t = alloc(16384);
     var n = _t_tar_add(t, 0, "a", 48, 420, "shared", 0);
     n = _t_tar_add(t, n, "b", 49, 420, 0, "a");
@@ -1267,16 +1419,18 @@ fn _test_tar_hard_links() {
     n = _t_tar_add(t, n, "abs", 49, 420, 0, canary);
     n = _t_tar_add(t, n, "s", 50, 511, 0, canary);
     n = _t_tar_add(t, n, "via", 49, 420, 0, "s");
-    n = _t_tar_add(t, n, "s2", 50, 511, 0, "/tmp");
+    n = _t_tar_add(t, n, "s2", 50, 511, 0, _tp_root());
     n = _t_tar_add(t, n, "thru", 49, 420, 0, "s2/stiva_x5_canary");
+    n = _t_tar_add(t, n, "up", 50, 511, 0, "../stiva_x5_canary");
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
     var buf = alloc(16);
-    var got = file_read_all("/tmp/stiva_x5/b", buf, 15);
+    var got = file_read_all(_tp("stiva_x5/b"), buf, 15);
     assert_eq(got, 6, "the link reads the file's bytes");
-    assert_eq(file_exists("/tmp/stiva_x5/esc"), 0, "a link out of dest is skipped");
-    assert_eq(file_exists("/tmp/stiva_x5/abs"), 0, "an absolute link is skipped");
-    assert_eq(_stor_lkind("/tmp/stiva_x5/via"), 0 - 1, "a link to a symlink is skipped");
-    assert_eq(_stor_lkind("/tmp/stiva_x5/thru"), 0 - 1, "a link through a symlink is skipped");
+    assert_eq(file_exists(_tp("stiva_x5/esc")), 0, "a link out of dest is skipped");
+    assert_eq(file_exists(_tp("stiva_x5/abs")), 0, "an absolute link is skipped");
+    assert_eq(_stor_lkind(_tp("stiva_x5/via")), 0 - 1, "a link to a symlink is skipped");
+    assert_eq(_stor_lkind(_tp("stiva_x5/thru")), 0 - 1, "a link through a symlink is skipped");
+    assert_eq(_stor_lkind(_tp("stiva_x5/up")), 0 - 1, "and a symlink that climbs out of dest");
     assert_eq(_t_canary_intact(canary), 1, "the host file is untouched");
     return 0;
 }
@@ -1309,7 +1463,7 @@ fn _test_tar_pax_long_name() {
     var seg = "pppppppppppppppppppppppppppppppppppppppppppppppppp";    # 50
     var p = _stor_cat2(_stor_cat2(_stor_cat2(seg, "/"), seg), "/");
     p = _stor_cat2(_stor_cat2(p, seg), "/real.txt");
-    var dest = _t_fresh_dir("/tmp/stiva_x6");
+    var dest = _t_fresh_dir(_tp("stiva_x6"));
     var t = alloc(16384);
     var n = _t_tar_pax(t, 0, "path", p);
     n = _t_tar_add(t, n, "truncated.txt", 48, 420, "ok", 0);
@@ -1320,26 +1474,26 @@ fn _test_tar_pax_long_name() {
     n = _t_tar_add(t, n, "after.txt", 48, 420, "yes", 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the archive extracts");
     assert_eq(file_exists(_stor_join(dest, p)), 1, "the file is at its PAX path");
-    assert_eq(file_exists("/tmp/stiva_x6/truncated.txt"), 0, "not at the truncated name");
+    assert_eq(file_exists(_tp("stiva_x6/truncated.txt")), 0, "not at the truncated name");
     var rl = alloc(64);
-    var rn = sys_readlink("/tmp/stiva_x6/lnk", rl, 63);
+    var rn = sys_readlink(_tp("stiva_x6/lnk"), rl, 63);
     if (rn < 0) { rn = 0; }
     store8(rl + rn, 0);
     assert_streq(rl, "/a/long/link/target", "linkpath reaches the symlink");
-    assert_eq(file_exists("/tmp/stiva_x6/safe.txt"), 0, "a PAX path gets the same name checks");
-    assert_eq(file_exists("/tmp/escape"), 0, "and cannot leave dest");
-    assert_eq(file_exists("/tmp/stiva_x6/after.txt"), 1, "a PAX record covers one entry only");
+    assert_eq(file_exists(_tp("stiva_x6/safe.txt")), 0, "a PAX path gets the same name checks");
+    assert_eq(file_exists(_tp("escape")), 0, "and cannot leave dest");
+    assert_eq(file_exists(_tp("stiva_x6/after.txt")), 1, "a PAX record covers one entry only");
     return 0;
 }
 
 fn _test_tar_bad_checksum_refused() {
     test_group("tar_bad_checksum_refused");
-    var dest = _t_fresh_dir("/tmp/stiva_x7");
+    var dest = _t_fresh_dir(_tp("stiva_x7"));
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "f", 48, 420, "data", 0);
     store8(t + 1, 120);                        # corrupt the name after sealing
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0 - 1, "a bad checksum fails the extract");
-    assert_eq(file_exists("/tmp/stiva_x7/fx"), 0, "and nothing is written");
+    assert_eq(file_exists(_tp("stiva_x7/fx")), 0, "and nothing is written");
     store8(t + 1, 0);
     assert_eq(_stor_extract_tar(t, n + 1024, dest), 0, "the sealed header extracts");
     # The signed sum of historic writers is accepted as well.
@@ -1357,15 +1511,15 @@ fn _test_tar_bad_checksum_refused() {
 # `Config` as a symlink to a host file used to copy that file into a world-readable blob.
 fn _test_archive_member_links_are_not_read() {
     test_group("archive_member_links_are_not_read");
-    var canary = _t_canary("/tmp/stiva_x8_canary");
-    var root = _t_fresh_dir("/tmp/stiva_x8_root");
+    var canary = _t_canary(_tp("stiva_x8_canary"));
+    var root = _t_fresh_dir(_tp("stiva_x8_root"));
     var store = image_store_new(root);
     var mj = "[{\"Config\":\"c.json\",\"RepoTags\":[\"evil:1\"],\"Layers\":[\"l.tar\"]}]";
     var t = alloc(16384);
     var n = _t_tar_add(t, 0, "manifest.json", 48, 420, mj, 0);
     n = _t_tar_add(t, n, "c.json", 50, 511, 0, canary);
     n = _t_tar_add(t, n, "l.tar", 50, 511, 0, canary);
-    var path = "/tmp/stiva_x8.tar";
+    var path = _tp("stiva_x8.tar");
     file_write_all(path, t, n + 1024);
     image_store_load_archive(store, path);
     var digest = sha256_digest("secret", 6);
@@ -1378,8 +1532,8 @@ fn _test_archive_member_links_are_not_read() {
 # A layer shipping `.unpacked` as a symlink used to get its target truncated.
 fn _test_layer_marker_lives_beside_the_layer() {
     test_group("layer_marker_lives_beside_the_layer");
-    var canary = _t_canary("/tmp/stiva_x9_canary");
-    var root = _t_fresh_dir("/tmp/stiva_x9_root");
+    var canary = _t_canary(_tp("stiva_x9_canary"));
+    var root = _t_fresh_dir(_tp("stiva_x9_root"));
     var store = image_store_new(root);
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, ".unpacked", 50, 511, 0, canary);
@@ -1420,7 +1574,7 @@ fn _t_store_with_image(root) {
 # `gc` used to treat an index it could not read as "nothing is referenced", and delete every blob.
 fn _test_gc_refuses_an_index_it_cannot_read() {
     test_group("gc_refuses_an_index_it_cannot_read");
-    var root = "/tmp/stiva_x10_root";
+    var root = _tp("stiva_x10_root");
     var store = _t_store_with_image(root);
     var im: Image = vec_get(image_store_list(store), 0);
     var id = im.id;
@@ -1459,7 +1613,7 @@ fn _test_ref_name_is_checked() {
 # `prune` removes a set in one pass. Each image's own blobs go, and the others' stay.
 fn _test_remove_set_keeps_the_rest() {
     test_group("remove_set_keeps_the_rest");
-    var root = "/tmp/stiva_x14_root";
+    var root = _tp("stiva_x14_root");
     var store = _t_store_with_image(root);
     var t = alloc(8192);
     var n = _t_tar_add(t, 0, "g", 48, 420, "other", 0);
@@ -1487,16 +1641,16 @@ fn _test_remove_set_keeps_the_rest() {
 # The file holds passwords. It used to land at 0644 in a 0755 directory, through a planted link.
 fn _test_credentials_file_is_private() {
     test_group("credentials_file_is_private");
-    var dir = "/tmp/stiva_x12/.stiva";
-    _stor_remove_dir_all("/tmp/stiva_x12");
-    sys_mkdir("/tmp/stiva_x12", 493);
-    var path = "/tmp/stiva_x12/.stiva/credentials.json";
+    var dir = _tp("stiva_x12/.stiva");
+    _stor_remove_dir_all(_tp("stiva_x12"));
+    sys_mkdir(_tp("stiva_x12"), 493);
+    var path = _tp("stiva_x12/.stiva/credentials.json");
     var store = map_new();
     credential_store_set(store, "reg.test", "user", "pw");
     assert_eq(_credential_store_save_to(store, path), 0, "saved");
     assert_eq(_t_mode(path), 384, "the file is 0600");
     assert_eq(_t_mode(dir), 448, "the directory is 0700");
-    var canary = _t_canary("/tmp/stiva_x12_canary");
+    var canary = _t_canary(_tp("stiva_x12_canary"));
     xunlink(path);
     sys_symlink(canary, path);
     assert_eq(_credential_store_save_to(store, path), 0, "saved over a planted link");
@@ -1506,8 +1660,8 @@ fn _test_credentials_file_is_private() {
     return 0;
 }
 
-# sankoch's one-shot gzip_decompress stops at 16 MiB whatever buffer it gets, so every gzip layer
-# over that size failed to unpack. A real base image is over it.
+# sankoch's one-shot gzip_decompress stops at 16 MiB whatever buffer it gets, and zstd_decompress
+# has too since 2.9.17, so every layer over that size failed to unpack. A real base image is over it.
 fn _test_big_layers_unpack() {
     test_group("big_layers_unpack");
     var fsize = 20971520;
@@ -1525,18 +1679,18 @@ fn _test_big_layers_unpack() {
     var gz = alloc(fsize + 65536);
     var glen = _stor_gzip_compress(tar, tlen, gz, fsize + 65536);
     assert(glen > 0, "compressed");
-    var d1 = _t_fresh_dir("/tmp/stiva_x13");
+    var d1 = _t_fresh_dir(_tp("stiva_x13"));
     assert_eq(_stor_unpack_gz_bytes(gz, glen, d1), 0, "a 20 MiB gzip layer unpacks");
     var c1 = alloc(8);
-    _stor_read_file("/tmp/stiva_x13/bin/f0", c1);
+    _stor_read_file(_tp("stiva_x13/bin/f0"), c1);
     assert_eq(load64(c1), fsize, "every byte of it");
     var zs = alloc(fsize + 65536);
     var zlen = zstd_compress(tar, tlen, zs, fsize + 65536);
     assert(zlen > 0, "compressed with zstd");
-    var d2 = _t_fresh_dir("/tmp/stiva_x13");
+    var d2 = _t_fresh_dir(_tp("stiva_x13"));
     assert_eq(_stor_unpack_zstd_bytes(zs, zlen, d2), 0, "a 20 MiB zstd layer unpacks");
     var c2 = alloc(8);
-    _stor_read_file("/tmp/stiva_x13/bin/f0", c2);
+    _stor_read_file(_tp("stiva_x13/bin/f0"), c2);
     assert_eq(load64(c2), fsize, "every byte of it");
     return 0;
 }
@@ -1544,12 +1698,12 @@ fn _test_big_layers_unpack() {
 # Layers keep the setuid bits an image carries, so nobody else may reach them.
 fn _test_layers_dir_is_private() {
     test_group("layers_dir_is_private");
-    var root = _t_fresh_dir("/tmp/stiva_x11_root");
+    var root = _t_fresh_dir(_tp("stiva_x11_root"));
     image_store_new(root);
-    assert_eq(_t_mode("/tmp/stiva_x11_root/layers"), 448, "a new store's layers are 0700");
-    sys_chmod("/tmp/stiva_x11_root/layers", 493);
+    assert_eq(_t_mode(_tp("stiva_x11_root/layers")), 448, "a new store's layers are 0700");
+    sys_chmod(_tp("stiva_x11_root/layers"), 493);
     image_store_new(root);
-    assert_eq(_t_mode("/tmp/stiva_x11_root/layers"), 448, "an existing 0755 is tightened");
+    assert_eq(_t_mode(_tp("stiva_x11_root/layers")), 448, "an existing 0755 is tightened");
     assert_eq(_t_mode(root), 493, "the root the user chose is left alone");
     return 0;
 }
@@ -1558,7 +1712,7 @@ fn _test_layers_dir_is_private() {
 # uncompressed layer tars) is converted into a valid OCI image on load.
 fn _test_docker_archive_load() {
     test_group("docker_archive_load");
-    var d = "/tmp/stiva_dka_src";
+    var d = _tp("stiva_dka_src");
     _stor_remove_dir_all(d);
     sys_mkdir(d, 493);
     var cfg = "{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:aaa0000000000000000000000000000000000000000000000000000000000000\"]}}";   #skip-lint
@@ -1567,26 +1721,26 @@ fn _test_docker_archive_load() {
     file_write_all(_stor_cat2(d, "/layer.tar"), lay, strlen(lay));
     var man = "[{\"Config\":\"config.json\",\"RepoTags\":[\"myapp:v9\"],\"Layers\":[\"layer.tar\"]}]";
     file_write_all(_stor_cat2(d, "/manifest.json"), man, strlen(man));
-    assert_eq(create_tar(d, "/tmp/stiva_dka.tar"), 1, "pack docker-archive");
+    assert_eq(create_tar(d, _tp("stiva_dka.tar")), 1, "pack docker-archive");
 
-    var sr = "/tmp/stiva_dka_store";
+    var sr = _tp("stiva_dka_store");
     _stor_remove_dir_all(sr);
     var store = image_store_new(sr);
-    assert_eq(image_store_load_archive(store, "/tmp/stiva_dka.tar"), 1, "loaded 1 image from docker-archive");
+    assert_eq(image_store_load_archive(store, _tp("stiva_dka.tar")), 1, "loaded 1 image from docker-archive");
     var listed = image_store_list(store);
     assert_eq(vec_len(listed), 1, "one image in store");
     var got = vec_get(listed, 0);
     # RepoTag "myapp:v9" → docker.io/library/myapp:v9 (Docker-hub normalization).
     assert_eq(streq(image_ref_full_ref(_image_reference(got)), "docker.io/library/myapp:v9"), 1, "ref normalized");
     assert_eq(vec_len(_img_layers(got)), 1, "one gzip layer");
-    assert_eq(file_exists("/tmp/stiva_dka_store/oci-layout"), 1, "oci-layout written on load");
+    assert_eq(file_exists(_tp("stiva_dka_store/oci-layout")), 1, "oci-layout written on load");
     # a non-archive tar (no oci-layout, no manifest.json) is rejected.
-    var junk = "/tmp/stiva_dka_junk";
+    var junk = _tp("stiva_dka_junk");
     _stor_remove_dir_all(junk);
     sys_mkdir(junk, 493);
     file_write_all(_stor_cat2(junk, "/hello.txt"), "hi", 2);
-    create_tar(junk, "/tmp/stiva_dka_junk.tar");
-    assert_eq(image_store_load_archive(store, "/tmp/stiva_dka_junk.tar"), 0 - 1, "non-archive rejected");
+    create_tar(junk, _tp("stiva_dka_junk.tar"));
+    assert_eq(image_store_load_archive(store, _tp("stiva_dka_junk.tar")), 0 - 1, "non-archive rejected");
     return 0;
 }
 
@@ -1594,26 +1748,26 @@ fn _test_docker_archive_load() {
 # dir (absolute or "..") must NOT read arbitrary host files — the image is skipped.
 fn _test_docker_archive_rejects_traversal() {
     test_group("docker_archive_rejects_traversal");
-    var d = "/tmp/stiva_dt_src";
+    var d = _tp("stiva_dt_src");
     _stor_remove_dir_all(d);
     sys_mkdir(d, 493);
-    file_write_all("/tmp/stiva_dt_secret", "TOPSECRET", 9);   # a file OUTSIDE the archive
+    file_write_all(_tp("stiva_dt_secret"), "TOPSECRET", 9);   # a file OUTSIDE the archive
     var man = "[{\"Config\":\"../stiva_dt_secret\",\"RepoTags\":[\"evil:1\"],\"Layers\":[\"../stiva_dt_secret\"]}]";
     file_write_all(_stor_cat2(d, "/manifest.json"), man, strlen(man));
-    create_tar(d, "/tmp/stiva_dt.tar");
-    var sr = "/tmp/stiva_dt_store";
+    create_tar(d, _tp("stiva_dt.tar"));
+    var sr = _tp("stiva_dt_store");
     _stor_remove_dir_all(sr);
     var store = image_store_new(sr);
-    assert_eq(image_store_load_archive(store, "/tmp/stiva_dt.tar"), 0, "traversal manifest → 0 images");
+    assert_eq(image_store_load_archive(store, _tp("stiva_dt.tar")), 0, "traversal manifest → 0 images");
     assert_eq(vec_len(image_store_list(store)), 0, "no image ingested from host-file escape");
-    xunlink("/tmp/stiva_dt_secret");
+    xunlink(_tp("stiva_dt_secret"));
     return 0;
 }
 
 # prepare_layers on a store with no matching blob returns 0 (LayerUnpack).
 fn _test_prepare_layers_missing_blob() {
     test_group("prepare_layers_missing_blob");
-    var root = "/tmp/stiva-prep-missing";
+    var root = _tp("stiva-prep-missing");
     var store = image_store_new(root);
     assert(store != 0, "store created");
     var layers = vec_new();
@@ -1626,7 +1780,7 @@ fn _test_prepare_layers_missing_blob() {
 # prepare_layers unpacks a real gzip'd layer, then dedups on a second call.
 fn _test_prepare_layers_dedup() {
     test_group("prepare_layers_dedup");
-    var root = "/tmp/stiva-prep-dedup";
+    var root = _tp("stiva-prep-dedup");
     var store = image_store_new(root);
     assert(store != 0, "store created");
 
@@ -1664,6 +1818,314 @@ fn _test_prepare_layers_dedup() {
     return 0;
 }
 
+# ── several processes at one store ──
+
+# A layer of `files` small files in `store`, which `prepare_layers` has not seen. Returns the vec it takes.
+fn _t_layer_of(store, files) {
+    var tar = alloc(files * 1024 + 1024);
+    var n = 0;
+    var i = 0;
+    while (i < files) {
+        n = _t_tar_add(tar, n, _t_num("f", i), 48, 420, "x", 0);
+        i = i + 1;
+    }
+    var gz = alloc(files * 1024 + 8192);
+    var glen = _stor_gzip_compress(tar, n + 1024, gz, files * 1024 + 8192);
+    var digest = sha256_digest(gz, glen);
+    assert(image_store_store_blob(store, digest, gz, glen) != 0, "blob stored");
+    var layers = vec_new();
+    vec_push(layers, layer_new(digest, glen, media_oci_layer()));
+    return layers;
+}
+
+# "<prefix><n>".
+fn _t_num(prefix, n) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, prefix);
+    str_builder_add_int(sb, n);
+    return str_cstr(str_builder_build(sb));
+}
+
+fn _test_img_lock() {
+    test_group("img_lock");
+    var path = _tp("a.lock");
+    var next = file_open(_tp_root(), O_RDONLY, 0);
+    file_close(next);
+    var a = _img_lock(path, LOCK_SH);
+    var b = _img_lock(path, LOCK_SH | LOCK_NB);
+    assert(a >= 0 && b >= 0, "two share it");
+    assert_eq(_img_lock(path, LOCK_EX | LOCK_NB), 0 - 2, "and a third cannot have it alone");
+    _img_unlock(a);
+    assert_eq(_img_lock(path, LOCK_EX | LOCK_NB), 0 - 2, "nor while one of them is left");
+    _img_unlock(b);
+    a = _img_lock(path, LOCK_EX | LOCK_NB);
+    assert(a >= 0, "then it can");
+    var pid = sys_fork();
+    if (pid == 0) {
+        sleep_ms(10000);
+        sys_exit_group(0);
+    }
+    _img_unlock(a);
+    a = _img_lock(path, LOCK_EX | LOCK_NB);
+    assert(a >= 0, "a child that has the open file does not keep the lock");
+    _tp_kill(pid);
+    _ao_exit_code(pid);
+    _img_unlock(a);
+    assert_eq(_img_lock(_tp("no-such-dir/a.lock"), LOCK_EX), 0 - 1, "no lock to be had");
+    assert_eq(_img_unlock(0 - 1), 0, "which is nothing to release");
+    assert_eq(_img_lock(path, LOCK_EX | 32), 0 - 1, "a refusal that is not another holder's");
+    assert_eq(file_open(_tp_root(), O_RDONLY, 0), next, "and none of it kept a descriptor");
+    file_close(next);
+    return 0;
+}
+
+# A second first run of an image waits for the one that is unpacking, and then takes what it finds. It
+# used to clear the half-written layer away and write its own, under a container that was starting on it.
+fn _test_prepare_layers_waits_its_turn() {
+    test_group("prepare_layers_waits_its_turn");
+    var store = image_store_new(_t_fresh_dir(_tp("stiva-turn")));
+    var layers = _t_layer_of(store, 3);
+    var dir = _stor_cat2(_tp("stiva-turn/layers/"), digest_hex(_layer_digest(vec_get(layers, 0))));
+    var lock = _img_lock(_stor_cat2(dir, ".lock"), LOCK_EX);
+    assert(lock >= 0, "the layer is ours");
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (prepare_layers(store, layers) == 0) { sys_exit_group(2); }
+        sys_exit_group(file_exists(_stor_cat2(dir, "/ours")));
+    }
+    assert_eq(_ao_waits(pid), 1, "another process waits");
+    assert_eq(file_exists(dir), 0, "and has touched nothing");
+    sys_mkdir(dir, 493);
+    file_write_all(_stor_cat2(dir, "/ours"), "x", 1);
+    file_write_all(_stor_cat2(dir, ".unpacked"), "", 0);
+    _img_unlock(lock);
+    assert_eq(_ao_exit_code(pid), 1, "then it uses the layer it finds there");
+
+    # A whole layer is not written again, so a run that finds one asks for no lock.
+    lock = _img_lock(_stor_cat2(dir, ".lock"), LOCK_EX);
+    pid = sys_fork();
+    if (pid == 0) { sys_exit_group(vec_len(prepare_layers(store, layers))); }
+    var status = alloc(8);
+    var tries = 0;
+    while (tries < 1000 && sys_waitpid(pid, status, 1) == 0) {
+        sleep_ms(10);
+        tries = tries + 1;
+    }
+    _img_unlock(lock);
+    assert(tries < 1000, "a layer that is there is not waited for");
+    if (tries < 1000) { assert_eq(WEXITSTATUS(load32(status)), 1, "and is answered"); }
+    else { _ao_exit_code(pid); }
+    return 0;
+}
+
+# Eight first runs at once. Each finds every file of the layer, for as long as it looks.
+fn _test_prepare_layers_at_once() {
+    test_group("prepare_layers_at_once");
+    var round = 0;
+    while (round < 3) {
+        var root = _tp(_t_num("stiva-once-", round));
+        var store = image_store_new(_t_fresh_dir(root));
+        var layers = _t_layer_of(store, 200);
+        var go = _stor_cat2(root, "/go");
+        var pids = vec_new();
+        var c = 0;
+        while (c < 8) {
+            var pid = sys_fork();
+            if (pid == 0) {
+                while (file_exists(go) == 0) { sleep_ms(1); }
+                var dirs = prepare_layers(store, layers);
+                if (dirs == 0) { sys_exit_group(2); }
+                var look = 0;
+                while (look < 5) {
+                    var i = 0;
+                    while (i < 200) {
+                        if (file_exists(_stor_cat2(vec_get(dirs, 0), _t_num("/f", i))) == 0) { sys_exit_group(1); }
+                        i = i + 1;
+                    }
+                    look = look + 1;
+                }
+                sys_exit_group(0);
+            }
+            vec_push(pids, pid);
+            c = c + 1;
+        }
+        file_write_all(go, "", 0);
+        var bad = 0;
+        while (vec_len(pids) > 0) {
+            if (_ao_exit_code(vec_pop(pids)) != 0) { bad = bad + 1; }
+        }
+        assert_eq(bad, 0, "all eight have the whole layer");
+        round = round + 1;
+    }
+    return 0;
+}
+
+# A marker is worth what it stands beside. One whose layer was removed used to vouch for the next
+# unpack from its first file on, a failed one included.
+fn _test_prepare_layers_stale_marker() {
+    test_group("prepare_layers_stale_marker");
+    var root = _t_fresh_dir(_tp("stiva-stale"));
+    var store = image_store_new(root);
+    var layers = _t_layer_of(store, 3);
+    var digest = _layer_digest(vec_get(layers, 0));
+    var dir = _stor_cat2(_stor_cat2(root, "/layers/"), digest_hex(digest));
+    assert(prepare_layers(store, layers) != 0, "unpacked");
+    _stor_remove_dir_all(dir);
+    file_write_all(_img_blob_path(root, digest), "not a layer", 11);
+    assert_eq(prepare_layers(store, layers), 0, "the unpack fails");
+    assert_eq(prepare_layers(store, layers), 0, "and does not count the next time either");
+
+    # A marker that cannot be written: the next process would clear this layer away, so it is not used.
+    layers = _t_layer_of(store, 4);
+    dir = _stor_cat2(_stor_cat2(root, "/layers/"), digest_hex(_layer_digest(vec_get(layers, 0))));
+    sys_mkdir(_stor_cat2(dir, ".unpacked"), 493);
+    assert_eq(prepare_layers(store, layers), 0, "a layer that cannot be marked is refused");
+    return 0;
+}
+
+# A tar of one file `name` at `path`, to import. Every name gives another image.
+fn _t_one_file_tar(path, name) {
+    var t = alloc(8192);
+    var n = _t_tar_add(t, 0, name, 48, 420, name, 0);
+    file_write_all(path, t, n + 1024);
+    return path;
+}
+
+# Eight imports at once. Each read the index and wrote it back with its own image added, so the last
+# to write was the only one of those that overlapped to keep its image. All of them exited 0.
+fn _test_index_adds_at_once() {
+    test_group("index_adds_at_once");
+    var round = 0;
+    while (round < 3) {
+        var root = _t_fresh_dir(_tp(_t_num("stiva-adds-", round)));
+        var store = image_store_new(root);
+        var go = _stor_cat2(root, "/go");
+        var pids = vec_new();
+        var c = 0;
+        while (c < 8) {
+            var tar = _t_one_file_tar(_stor_cat2(root, _t_num("/in", c)), _t_num("f", c));
+            var pid = sys_fork();
+            if (pid == 0) {
+                while (file_exists(go) == 0) { sleep_ms(1); }
+                if (image_import(store, tar, _t_num("app", c), "v1") == 0) { sys_exit_group(1); }
+                sys_exit_group(0);
+            }
+            vec_push(pids, pid);
+            c = c + 1;
+        }
+        file_write_all(go, "", 0);
+        var bad = 0;
+        while (vec_len(pids) > 0) {
+            if (_ao_exit_code(vec_pop(pids)) != 0) { bad = bad + 1; }
+        }
+        assert_eq(bad, 0, "every import succeeds");
+        assert_eq(vec_len(image_store_list(store)), 8, "and the index has all eight");
+        round = round + 1;
+    }
+    return 0;
+}
+
+# Whatever rewrites the index or sweeps by it waits for the one that is at it.
+fn _test_index_changes_wait() {
+    test_group("index_changes_wait");
+    var root = _tp("stiva-waits");
+    var store = _t_store_with_image(root);
+    var first = vec_get(image_store_list(store), 0);
+    assert_eq(image_store_tag(store, "local/app:v1", "local/b:v1"), 1, "a second name");
+    assert_eq(image_store_tag(store, "local/app:v1", "local/c:v1"), 1, "a third");
+    var b = image_store_find(store, "local/b:v1");
+    var what = 0;
+    while (what < 4) {
+        var lock = _il_lock_index(store);
+        assert(lock >= 0, "the index is ours");
+        var pid = sys_fork();
+        if (pid == 0) {
+            if (what == 0) { sys_exit_group(image_store_add_to_index(store, first)); }
+            if (what == 1) { sys_exit_group(image_store_remove_ref(store, b)); }
+            if (what == 2) { sys_exit_group(1 + image_store_gc(store)); }
+            sys_exit_group(image_store_remove(store, _img_id(first)));
+        }
+        if (what == 0) { assert_eq(_ao_waits(pid), 1, "an add waits"); }
+        if (what == 1) { assert_eq(_ao_waits(pid), 1, "so does the removal of a name"); }
+        if (what == 2) { assert_eq(_ao_waits(pid), 1, "and gc"); }
+        if (what == 3) { assert_eq(_ao_waits(pid), 1, "and the removal of an image"); }
+        _img_unlock(lock);
+        assert_eq(_ao_exit_code(pid), 1, "and then it is done");
+        what = what + 1;
+    }
+    assert_eq(vec_len(image_store_list(store)), 0, "no name is left");
+    return 0;
+}
+
+# The blobs of an image that is being added are in no index, and look like garbage. A sweep beside an
+# import used to take them, and the import then put an image in the index that nothing could read.
+fn _test_blobs_are_held_while_an_image_is_added() {
+    test_group("blobs_are_held_while_an_image_is_added");
+    var root = _tp("stiva-held");
+    var store = _t_store_with_image(root);
+    var arc = _tp("stiva-held.oci.tar");
+    var other = image_store_new(_t_fresh_dir(_tp("stiva-held-from")));
+    assert(image_import(other, _t_one_file_tar(_tp("stiva-held.tar"), "o"), "loaded", "v1") != 0, "another store's");
+    assert_eq(image_store_save_archive(other, "local/loaded:v1", arc), 1, "in an archive");
+    var tar = _t_one_file_tar(_tp("stiva-held-in.tar"), "n");
+    var how = 0;
+    while (how < 3) {
+        var lock = _il_lock_index(store);
+        var pid = sys_fork();
+        if (pid == 0) {
+            if (how == 0) {
+                if (image_import(store, tar, "imported", "v1") == 0) { sys_exit_group(0); }
+                sys_exit_group(1);
+            }
+            if (how == 1) { sys_exit_group(image_store_load_archive(store, arc)); }
+            sys_exit_group(image_store_tag(store, "local/app:v1", "local/tagged:v1"));
+        }
+        if (how == 0) { assert_eq(_ao_blobs_are_held(store, pid), 1, "import holds them"); }
+        if (how == 1) { assert_eq(_ao_blobs_are_held(store, pid), 1, "load holds them"); }
+        if (how == 2) { assert_eq(_ao_blobs_are_held(store, pid), 1, "tag holds them"); }
+        _img_unlock(lock);
+        assert_eq(_ao_exit_code(pid), 1, "and ends well");
+        how = how + 1;
+    }
+    assert_eq(_ao_is_complete(store, image_store_find(store, "local/imported:v1")), 1, "the imported image is whole");
+    assert_eq(_ao_is_complete(store, image_store_find(store, "local/loaded:v1")), 1, "the loaded one");
+    assert_eq(_ao_is_complete(store, image_store_find(store, "local/tagged:v1")), 1, "the tagged one");
+
+    # The sweeps, beside such a process. They leave the blobs and do not wait, because it may be a pull.
+    var hold = _il_hold_blobs(store);
+    var im = image_store_find(store, "local/imported:v1");
+    assert_eq(image_store_remove_ref(store, im), 1, "a name goes");
+    assert_eq(image_store_find(store, "local/imported:v1"), 0, "from the index");
+    assert_eq(_ao_is_complete(store, im), 1, "its blobs stay");
+    assert_eq(image_store_gc(store), 0 - 2, "gc says why it did nothing");
+    assert_eq(_ao_is_complete(store, im), 1, "and did nothing");
+    _img_unlock(hold);
+    assert_eq(image_store_gc(store), 3, "the next gc takes all three");
+    assert_eq(_ao_is_complete(store, im), 0, "of them");
+    assert_eq(_ao_is_complete(store, image_store_find(store, "local/loaded:v1")), 1, "and no other image's");
+    return 0;
+}
+
+# The blobs went first, so an index that could not be written still named an image that had none. Such
+# an index cannot be read in full, and refuses every removal after it.
+fn _test_remove_keeps_blobs_when_the_index_stays() {
+    test_group("remove_keeps_blobs_when_the_index_stays");
+    var root = _tp("stiva-stays");
+    var store = _t_store_with_image(root);
+    var im = vec_get(image_store_list(store), 0);
+    # What stands at the scratch name of the rewrite keeps it from being made, for root as well.
+    var in_the_way = _img_scratch_path(_il_index_path(root), ".tmp");
+    sys_mkdir(in_the_way, 493);
+    assert_eq(image_store_remove(store, _img_id(im)), 0, "the image cannot be removed");
+    assert_eq(_ao_is_complete(store, im), 1, "and is whole");
+    assert_eq(image_store_remove_ref(store, im), 0, "nor its name");
+    assert_eq(_ao_is_complete(store, im), 1, "and it is still whole");
+    sys_rmdir(in_the_way);
+    assert_eq(image_store_remove_ref(store, im), 1, "then it can");
+    assert_eq(_ao_is_complete(store, im), 0, "and its blobs go");
+    return 0;
+}
+
 # ── flatten_layers (net-new — the rootfs when overlayfs is unavailable) ──────
 
 # Stacking + perms: two layers merged bottom-to-top. The upper layer wins on a
@@ -1672,9 +2134,9 @@ fn _test_prepare_layers_dedup() {
 # still be an unrunnable container.
 fn _test_flatten_layers_stacks_and_preserves_perms() {
     test_group("flatten_layers_stacks_and_preserves_perms");
-    var l0 = "/tmp/stiva_flat_l0";
-    var l1 = "/tmp/stiva_flat_l1";
-    var dst = "/tmp/stiva_flat_rootfs";
+    var l0 = _tp("stiva_flat_l0");
+    var l1 = _tp("stiva_flat_l1");
+    var dst = _tp("stiva_flat_rootfs");
     _stor_remove_dir_all(l0);
     _stor_remove_dir_all(l1);
     _stor_remove_dir_all(dst);
@@ -1728,7 +2190,7 @@ fn _test_flatten_layers_stacks_and_preserves_perms() {
 # them would fail every create for a layerless image.
 fn _test_flatten_layers_empty() {
     test_group("flatten_layers_empty");
-    var dst = "/tmp/stiva_flat_empty";
+    var dst = _tp("stiva_flat_empty");
     _stor_remove_dir_all(dst);
     assert_eq(flatten_layers(vec_new(), dst), 0, "no layers => ok");
     assert_eq(file_exists(dst), 1, "dest created");
@@ -1736,7 +2198,7 @@ fn _test_flatten_layers_empty() {
 }
 
 # Security: a lower layer's symlink must not be followed when a higher layer
-# ships a directory of the same name. `usr -> /tmp/stiva_flat_escape_target`
+# ships a directory of the same name. `usr -> stiva_flat_escape_target`
 # then `usr/pwned` would write OUTSIDE the rootfs; the directory must displace
 # the link instead. Mirrors tar_extract_rejects_traversal on the unpack side.
 # The existing escape test uses a WRITABLE destination parent, where the
@@ -1745,7 +2207,7 @@ fn _test_flatten_layers_empty() {
 # surviving symlink was then chmod'd, descended into, and written through.
 fn _test_flatten_layers_escape_readonly_parent_file() {
     test_group("flatten_layers_escape_readonly_parent_file");
-    var base = "/tmp/stiva_flat_ro";
+    var base = _tp("stiva_flat_ro");
     _stor_remove_dir_all(base);
     sys_mkdir(base, 493);
     var victim = _stor_join(base, "VICTIM.txt");
@@ -1789,7 +2251,7 @@ fn _test_flatten_layers_readonly_dir_still_populates() {
     # A 0555 directory is ordinary image content (every /nix/store path). If its
     # mode is applied BEFORE its children are written, the whole create fails —
     # and only when unprivileged, since root has CAP_DAC_OVERRIDE.
-    var base = "/tmp/stiva_flat_rodir";
+    var base = _tp("stiva_flat_rodir");
     _stor_remove_dir_all(base);
     sys_mkdir(base, 493);
     var l0 = _stor_join(base, "l0");
@@ -1816,7 +2278,7 @@ fn _test_flatten_layers_unreadable_file_is_skipped() {
     # A mode-0000 file is legal image content; under overlayfs it simply reads
     # as denied inside the container. Failing the create would make an
     # unprivileged run reject images a privileged one accepts.
-    var base = "/tmp/stiva_flat_unread";
+    var base = _tp("stiva_flat_unread");
     _stor_remove_dir_all(base);
     sys_mkdir(base, 493);
     var l0 = _stor_join(base, "l0");
@@ -1839,7 +2301,7 @@ fn _test_flatten_layers_long_symlink_target() {
     test_group("flatten_layers_long_symlink_target");
     # A target over the old 1023-byte buffer was silently truncated into a link
     # to a DIFFERENT path, with a success return.
-    var base = "/tmp/stiva_flat_long";
+    var base = _tp("stiva_flat_long");
     _stor_remove_dir_all(base);
     sys_mkdir(base, 493);
     var l0 = _stor_join(base, "l0");
@@ -1869,10 +2331,10 @@ fn _test_flatten_layers_long_symlink_target() {
 
 fn _test_flatten_layers_no_symlink_escape() {
     test_group("flatten_layers_no_symlink_escape");
-    var l0 = "/tmp/stiva_flat_e0";
-    var l1 = "/tmp/stiva_flat_e1";
-    var dst = "/tmp/stiva_flat_erootfs";
-    var outside = "/tmp/stiva_flat_escape_target";
+    var l0 = _tp("stiva_flat_e0");
+    var l1 = _tp("stiva_flat_e1");
+    var dst = _tp("stiva_flat_erootfs");
+    var outside = _tp("stiva_flat_escape_target");
     _stor_remove_dir_all(l0);
     _stor_remove_dir_all(l1);
     _stor_remove_dir_all(dst);
@@ -1903,7 +2365,7 @@ fn _test_flatten_layers_no_symlink_escape() {
 # container_manager_create runs when the overlay mount is unavailable.
 fn _test_flatten_layers_from_prepared() {
     test_group("flatten_layers_from_prepared");
-    var root = "/tmp/stiva-flat-prep";
+    var root = _tp("stiva-flat-prep");
     _stor_remove_dir_all(root);
     var store = image_store_new(root);
     assert(store != 0, "store created");
@@ -1938,7 +2400,7 @@ fn _test_flatten_layers_from_prepared() {
 # happy path the Rust doc promises).
 fn _test_verify_integrity_clean() {
     test_group("verify_integrity_clean");
-    var root = "/tmp/stiva-verify-clean";
+    var root = _tp("stiva-verify-clean");
     var store = image_store_new(root);
     assert(store != 0, "store created");
     var data = "hello integrity";
@@ -1953,7 +2415,7 @@ fn _test_verify_integrity_clean() {
 # content-addressed name, reporting its digest.
 fn _test_verify_integrity_detects_corruption() {
     test_group("verify_integrity_detects_corruption");
-    var root = "/tmp/stiva-verify-corrupt";
+    var root = _tp("stiva-verify-corrupt");
     var store = image_store_new(root);
     assert(store != 0, "store created");
     var data = "original blob bytes";
@@ -1988,9 +2450,9 @@ fn _wh_exists(dir, name) {
 
 fn _test_whiteout_removes_a_lower_layer_file() {
     test_group("whiteout_removes_a_lower_layer_file");
-    var l0 = "/tmp/stiva-wh-l0";
-    var l1 = "/tmp/stiva-wh-l1";
-    var dst = "/tmp/stiva-wh-dst";
+    var l0 = _tp("stiva-wh-l0");
+    var l1 = _tp("stiva-wh-l1");
+    var dst = _tp("stiva-wh-dst");
     _stor_remove_dir_all(l0); _stor_remove_dir_all(l1); _stor_remove_dir_all(dst);
     _wh_file(l0, "keep.txt", "keep\n");
     _wh_file(l0, "gone.txt", "gone\n");
@@ -2011,9 +2473,9 @@ fn _test_whiteout_removes_a_lower_layer_file() {
 
 fn _test_whiteout_removes_a_lower_layer_directory() {
     test_group("whiteout_removes_a_lower_layer_directory");
-    var l0 = "/tmp/stiva-wh2-l0";
-    var l1 = "/tmp/stiva-wh2-l1";
-    var dst = "/tmp/stiva-wh2-dst";
+    var l0 = _tp("stiva-wh2-l0");
+    var l1 = _tp("stiva-wh2-l1");
+    var dst = _tp("stiva-wh2-dst");
     _stor_remove_dir_all(l0); _stor_remove_dir_all(l1); _stor_remove_dir_all(dst);
     _wh_file(_stor_cat2(l0, "/subdir"), "inner.txt", "inner\n");
     _wh_file(l1, ".wh.subdir", "");
@@ -2027,9 +2489,9 @@ fn _test_whiteout_removes_a_lower_layer_directory() {
 
 fn _test_whiteout_opaque_hides_inherited_contents() {
     test_group("whiteout_opaque_hides_inherited_contents");
-    var l0 = "/tmp/stiva-wh3-l0";
-    var l1 = "/tmp/stiva-wh3-l1";
-    var dst = "/tmp/stiva-wh3-dst";
+    var l0 = _tp("stiva-wh3-l0");
+    var l1 = _tp("stiva-wh3-l1");
+    var dst = _tp("stiva-wh3-dst");
     _stor_remove_dir_all(l0); _stor_remove_dir_all(l1); _stor_remove_dir_all(dst);
     _wh_file(_stor_cat2(l0, "/d"), "old1.txt", "o1\n");
     _wh_file(_stor_cat2(l0, "/d"), "old2.txt", "o2\n");
@@ -2061,9 +2523,9 @@ fn _test_whiteout_name_cannot_escape() {
     assert_eq(_stor_wh_name_is_safe("a/b"), 0, "any slash at all");
 
     # End to end: a hostile marker must not delete outside the destination.
-    var l0 = "/tmp/stiva-wh4-l0";
-    var dst = "/tmp/stiva-wh4-dst";
-    var victim = "/tmp/stiva-wh4-victim";
+    var l0 = _tp("stiva-wh4-l0");
+    var dst = _tp("stiva-wh4-dst");
+    var victim = _tp("stiva-wh4-victim");
     _stor_remove_dir_all(l0); _stor_remove_dir_all(dst);
     _stor_mkdir_p(victim);
     file_write_all(_stor_cat2(victim, "/precious"), "KEEP\n", 5);
@@ -2080,10 +2542,10 @@ fn _test_whiteout_is_per_layer_not_global() {
     test_group("whiteout_is_per_layer_not_global");
     # A whiteout only hides layers BELOW it. A later layer re-adding the same
     # name must win.
-    var l0 = "/tmp/stiva-wh5-l0";
-    var l1 = "/tmp/stiva-wh5-l1";
-    var l2 = "/tmp/stiva-wh5-l2";
-    var dst = "/tmp/stiva-wh5-dst";
+    var l0 = _tp("stiva-wh5-l0");
+    var l1 = _tp("stiva-wh5-l1");
+    var l2 = _tp("stiva-wh5-l2");
+    var dst = _tp("stiva-wh5-dst");
     _stor_remove_dir_all(l0); _stor_remove_dir_all(l1);
     _stor_remove_dir_all(l2); _stor_remove_dir_all(dst);
     _wh_file(l0, "f.txt", "from-l0\n");
@@ -2107,6 +2569,9 @@ fn _test_whiteout_is_per_layer_not_global() {
 
 # Runs every case in store.tcyr, and returns the failure count as the exit status.
 fn main() {
+    _tp_open();
+    _test_lstat_buffer_survives_an_allocation_scope();     # first: it needs the first lstat
+    _test_image_field_layout();
     _test_oci_config_object_minimal();
     _test_oci_config_object_fields();
     _test_oci_config_object_repeated_keys();
@@ -2142,6 +2607,9 @@ fn main() {
     _test_unpack_layer_zstd_roundtrip();
     _test_unpack_layer_zstd_corrupt();
     _test_unpack_layer_zstd_fcs_bomb();
+    _test_unpack_layer_zstd_no_declared_size();
+    _test_unpack_layer_zstd_two_frames();
+    _test_unpack_layer_gz_members_and_stumps();
     _test_stor_decomp_limit();
     _test_unpack_layer_gz_bomb();
     _test_tar_perms_roundtrip();
@@ -2168,6 +2636,14 @@ fn main() {
     _test_docker_archive_rejects_traversal();
     _test_prepare_layers_missing_blob();
     _test_prepare_layers_dedup();
+    _test_img_lock();
+    _test_prepare_layers_waits_its_turn();
+    _test_prepare_layers_at_once();
+    _test_prepare_layers_stale_marker();
+    _test_index_adds_at_once();
+    _test_index_changes_wait();
+    _test_blobs_are_held_while_an_image_is_added();
+    _test_remove_keeps_blobs_when_the_index_stays();
     _test_flatten_layers_stacks_and_preserves_perms();
     _test_flatten_layers_empty();
     _test_flatten_layers_no_symlink_escape();
@@ -2183,8 +2659,9 @@ fn main() {
     _test_whiteout_opaque_hides_inherited_contents();
     _test_whiteout_name_cannot_escape();
     _test_whiteout_is_per_layer_not_global();
+    _tp_close();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

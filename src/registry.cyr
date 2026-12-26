@@ -962,13 +962,7 @@ fn credential_store_to_config(store, registry) {
 # The blocking client over sandhi's HTTPS transport. `Arc<RwLock<HashMap>>`
 # collapses to a plain map (single-node run-to-completion), so no locking.
 #
-# ── Why offset accessors and not `struct` declarations ──
-# The cycc struct-id 20/21 ↔ SIMD-sentinel miscompile is STILL OPEN and moves
-# with each compilation unit's struct-id assignment. Declaring new structs in
-# this file would RENUMBER struct ids in all five units that include it and
-# could move the collision onto a currently-clean struct. Adding zero structs
-# makes §B provably unable to perturb the existing assignment. Same idiom as
-# lib/sandhi.cyr's SANDHI_*_OFF enums.
+# The handles below are laid out by named offsets, the idiom of lib/sandhi.cyr's SANDHI_*_OFF enums.
 
 # RegistryClient layout — 32 bytes.
 #   REG_CL_CONFIG    @0  — RegistryConfig* | 0
@@ -1076,8 +1070,7 @@ var _REG_MANIFEST_MAX_BYTES = 8388608;   # 8 MiB
 var _REG_HTTP_TOTAL_MS = 60000;
 
 # Blob legs get their own, far larger budget. sandhi's total_ms is a deadline
-# for the WHOLE transfer (lib/sandhi.cyr:9081, :9463, enforced in the body loop
-# at :9610), not an idle timeout — so the 60 s control-plane budget caps every
+# for the WHOLE transfer, not an idle timeout — so the 60 s control-plane budget caps every
 # blob at whatever fits in a minute. A 400 MB layer on a 50 Mbit/s link needs
 # ~64 s and would fail, permanently and identically on every retry, since there
 # is no resume. 1 hour is a liveness backstop, not a rate expectation. The
@@ -1085,9 +1078,8 @@ var _REG_HTTP_TOTAL_MS = 60000;
 var _REG_BLOB_TOTAL_MS = 3600000;
 var _REG_HTTP_MAX_HOPS = 10;             # oracle: Policy::limited(10)
 
-# ⛔ total_ms is checked between reads, so it only ever fires while bytes are arriving. A server
-# that accepts the connection and then says nothing hangs a pull forever unless each read, write
-# and connect has a bound of its own.
+# A server that accepts the connection and then says nothing. total_ms ends that too since sandhi
+# 1.14.1, but a blob's is an hour, so each read, write and connect has a bound of its own.
 var _REG_CONNECT_MS = 30000;
 var _REG_IO_MS = 60000;
 
@@ -1247,7 +1239,8 @@ fn _reg_realm_allowed(client, ref, realm) {
 fn _reg_credentials_apply(cfg, ref) {
     var cc: RegistryConfig = cfg;
     if (cc.username == 0 || cc.password == 0 || cc.host == 0) { return 0; }
-    var reg = load64(ref + 0);                  # ImageRef.registry: see _reg_authenticated_request
+    var ir: ImageRef = ref;
+    var reg = ir.registry;
     if (streq(cc.host, reg) == 1) { return 1; }
     return streq(cc.host, registry_host(reg));
 }
@@ -1319,16 +1312,8 @@ fn _reg_authenticated_request(client, ref, method, url, scope, accept) {
     # docker.io ref caches under "docker.io|…" while the URL targets
     # registry-1.docker.io. Keying on the mapped host would re-authenticate on
     # every request.
-    #
-    # ImageRef.registry is read by RAW OFFSET (@0), not `var rr: ImageRef =
-    # ref; rr.registry`. The cycc struct-id 20/21 miscompile bites THIS
-    # function context in the 6-module tests/registry.tcyr unit under 6.4.77:
-    # the typed read returned a pointer-shaped garbage value, so the cache key
-    # became "<junk>|<scope>". Every lookup then missed and every request
-    # re-authenticated — a silent 3x request amplification against the
-    # registry, not a crash. Caught only because a test asserted the cached
-    # token was reachable by an independently-built key.
-    var key = _reg_cache_key(load64(ref + 0), scope);
+    var ir: ImageRef = ref;
+    var key = _reg_cache_key(ir.registry, scope);
 
     # ── Phase 1: cached-token attempt ──
     var tok = _reg_get_cached_token(client, key);
@@ -1540,10 +1525,7 @@ fn registry_resolve_manifest(client, ref) {
     }
     var pe: PlatformManifest = entry;
 
-    # Re-fetch pinned to the selected digest. The ref is built INLINE from the
-    # source ref's fields rather than through a helper: an ImageRef obtained
-    # from a wrapper fn reads back as garbage in some units under cycc 6.4.77
-    # (see CLAUDE.md — it fails silently, not with a crash).
+    # Re-fetch pinned to the selected digest.
     var sr: ImageRef = ref;
     var pinned = image_ref_new(sr.registry, sr.repository, sr.tag, pe.digest);
     var second = registry_fetch_manifest(client, pinned);
@@ -1687,10 +1669,8 @@ fn registry_fetch_blob_to_store(client, store, ref, digest, expected_size) {
     # already primed the same registry|scope key, so the common case is one
     # request per blob. Probing unconditionally would double the request count
     # of every layer in the image.
-    #
-    # ImageRef.registry by raw offset (@0) — see _reg_authenticated_request for
-    # why the typed read is not safe in this unit.
-    var key = _reg_cache_key(load64(ref + 0), scope);
+    var ir: ImageRef = ref;
+    var key = _reg_cache_key(ir.registry, scope);
     if (_reg_get_cached_token(client, key) == 0) {
         if (_reg_authenticated_request(client, ref, "HEAD", url, scope, 0) == 0) { return 0; }
     }
@@ -1796,8 +1776,9 @@ fn _reg_uint_str(n) {
 }
 
 # 1 when both URLs share scheme + host + port, as sandhi will read them. This is a security
-# control, so it must not have a URL grammar of its own: it once ended the authority at '#' and
-# sandhi does not, so `https://reg.test#.evil.example/x` passed here and connected elsewhere.
+# control, so it must not have a URL grammar of its own: it once ended the authority at '#' where
+# sandhi did not, so `https://reg.test#.evil.example/x` passed here and connected elsewhere. (sandhi
+# ends it there too since 1.14.1, as RFC 3986 says.)
 fn _reg_same_origin(a, b) {
     var ua = sandhi_url_parse(a);
     var ub = sandhi_url_parse(b);
@@ -1810,7 +1791,7 @@ fn _reg_same_origin(a, b) {
 # Headers for a body-carrying push leg: the cached push token, plus an optional
 # Content-Type and one optional extra header (Content-Range, for PATCH).
 # Content-Length is deliberately NOT set — sandhi emits it for POST/PUT/PATCH
-# itself (lib/sandhi.cyr:4256-4267) and rejects a duplicate.
+# itself and rejects a duplicate.
 #
 # `url` is compared against the API base and the Bearer token is attached ONLY
 # when they share an origin.
@@ -1821,14 +1802,15 @@ fn _reg_same_origin(a, b) {
 # with `Location: https://evil.example/x` and the oracle will PUT the layer
 # there WITH the Authorization header attached (registry.rs:610-625) — handing a
 # push-scoped registry token to an arbitrary host. sandhi already strips
-# Authorization when a *redirect* crosses origins (lib/sandhi.cyr:5077-5117);
+# Authorization when a *redirect* crosses origins;
 # this is the same policy applied to the Location hop, which is not a redirect
 # and so is not covered by it. A registry that genuinely offloads uploads to
 # another host must use a pre-signed URL, which is the norm.
 fn _reg_push_headers(client, ref, scope, url, base, ctype, xname, xval) {
     var auth = 0;
     if (_reg_same_origin(url, base) == 1) {
-        var tok = _reg_get_cached_token(client, _reg_cache_key(load64(ref + 0), scope));
+        var ir: ImageRef = ref;
+        var tok = _reg_get_cached_token(client, _reg_cache_key(ir.registry, scope));
         if (tok != 0) { auth = _reg_bearer(tok); }
     }
     var h = _reg_headers(0, auth);
@@ -1945,7 +1927,8 @@ fn _reg_push_send(client, ref, method, url, scope, ctype, xname, xval, body, ble
     }
     var fresh = _reg_acquire_token(client, ref, www, scope);
     if (fresh == 0) { return 0; }   # already failed + reported
-    _reg_cache_token(client, _reg_cache_key(load64(ref + 0), scope), fresh);
+    var rr: ImageRef = ref;
+    _reg_cache_token(client, _reg_cache_key(rr.registry, scope), fresh);
 
     var h2 = _reg_push_headers(client, ref, scope, url, base, ctype, xname, xval);
     if (h2 == 0) {
@@ -2071,7 +2054,7 @@ fn registry_push_manifest(client, ref, body, blen, ctype) {
     var url = _reg_cat2(_reg_cat2(_reg_cat2(_reg_api_base(client, ref), "/v2/"),
         rr.repository), _reg_cat2("/manifests/", rr.tag));
 
-    if (_reg_get_cached_token(client, _reg_cache_key(load64(ref + 0), scope)) == 0) {
+    if (_reg_get_cached_token(client, _reg_cache_key(rr.registry, scope)) == 0) {
         # Quiet for the same reason as the blob precheck: a 404 here means "no
         # such tag yet", which is the normal state of affairs when pushing.
         _reg_quiet = 1;

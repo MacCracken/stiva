@@ -27,14 +27,16 @@ include "src/agent.cyr"
 include "src/fleet.cyr"
 include "src/mcp.cyr"
 include "src/stiva_core.cyr"
+include "tests/scratch.cyr"
+include "tests/field_layout.cyr"
+include "tests/field_layout_run.cyr"
 
 # ══ §C ContainerManager (rust-old/src/container.rs) ══════════════
 # Inc-1: read-only core — new/list/get/persist/require_pid over the reused
-# state.json save/load. Container/ContainerConfig are NOT in the cycc struct-id
-# 20/21 class (this file's typed views are safe; see container.cyr).
+# state.json save/load.
 
 fn _cm_test_root() {
-    var root = _rt_cat2("/tmp/stiva-cm-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-cm-"), _rt_int_to_cstr(getpid()));
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     return root;
@@ -234,7 +236,7 @@ fn _test_stiva_run_ps_stop_rm() {
     kavach_init();
     var root = _cm_test_root();
     var s = stiva_new(_stiva_test_config(root));
-    var img = _test_import(image_store_new(root), "/tmp/stiva-fac.tar", "app", "v1",
+    var img = _test_import(image_store_new(root), _tp("stiva-fac.tar"), "app", "v1",
       "fac-rootfs", strlen("fac-rootfs"));
     assert_neq(img, 0, "image imported");
 
@@ -819,11 +821,9 @@ fn _agent_caps_contains(v, needle) {
 
 # ══ Facade registry verbs (§B Inc-10) ════════════════════
 #
-# These live in the 26-MODULE unit on purpose. The pull/push drivers are
-# compiled into five test units plus src/main.cyr but were exercised in only
-# the 6-module tests/registry.tcyr — and the cycc struct-id miscompile is
-# per-compilation-unit, so a driver green there proves nothing about the shape
-# the shipped binary uses. This is that missing coverage.
+# These live in the 26-MODULE unit on purpose. The pull/push drivers were
+# exercised only in tests/registry.tcyr, whose 7 modules are not the set the
+# shipped binary is built from. This is that missing coverage.
 
 enum MgCtxOff {
     MG_CTX_ROUTES = 0;
@@ -934,7 +934,7 @@ fn _mg_pull_ctx() {
 fn _test_mg_stiva_pull() {
     test_group("mg_stiva_pull");
     var ctx = _mg_pull_ctx();
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-pull");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-pull"));
     assert_neq(s, 0, "facade built");
     assert_neq(stiva_registry_client(s), 0, "registry client is live, not 0");
 
@@ -967,7 +967,7 @@ fn _test_mg_stiva_pull() {
 
 fn _test_mg_stiva_pull_bad_reference() {
     test_group("mg_stiva_pull_bad_reference");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-badref");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-badref"));
     assert_eq(stiva_pull(s, ""), 0, "empty reference refused");
     assert_eq(stiva_pull(s, 0), 0, "null reference refused");
     return 0;
@@ -976,7 +976,7 @@ fn _test_mg_stiva_pull_bad_reference() {
 fn _test_mg_stiva_push() {
     test_group("mg_stiva_push");
     var pctx = _mg_pull_ctx();
-    var s = _mg_stiva(pctx, "/tmp/stiva-mg-push");
+    var s = _mg_stiva(pctx, _tp("stiva-mg-push"));
     assert_neq(stiva_pull(s, "reg.test/library/alpine:latest"), 0, "pulled");
 
     # Re-point the same client at a push script.
@@ -1002,7 +1002,7 @@ fn _test_mg_stiva_push_default_target_is_the_image_ref() {
     # docker.io/library/sha256:<hex> — a private image pushed to Docker Hub
     # under a nonsense repository.
     var pctx = _mg_pull_ctx();
-    var s = _mg_stiva(pctx, "/tmp/stiva-mg-deftarget");
+    var s = _mg_stiva(pctx, _tp("stiva-mg-deftarget"));
     var im = stiva_pull(s, "reg.test/library/alpine:latest");
     assert_neq(im, 0, "pulled");
     var id = _img_id(im);
@@ -1034,7 +1034,7 @@ fn _test_mg_stiva_push_default_target_is_the_image_ref() {
 
 fn _test_mg_stiva_push_missing() {
     test_group("mg_stiva_push_missing");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-pushmiss");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-pushmiss"));
     assert_eq(stiva_push(s, "reg.test/nope:latest", 0), 0, "unknown image -> 0");
     return 0;
 }
@@ -1043,7 +1043,7 @@ fn _test_mg_stiva_list_tags() {
     test_group("mg_stiva_list_tags");
     var ctx = _mg_ctx_new();
     _mg_route(ctx, "GET", "/tags/list", 200, "{\"tags\":[\"a\",\"b\"]}");
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-tags");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-tags"));
     var t = stiva_list_tags(s, "reg.test/library/alpine:latest");
     assert_neq(t, 0, "tags returned");
     assert_eq(vec_len(t), 2, "two tags");
@@ -1059,7 +1059,7 @@ fn _test_mg_stiva_catalog() {
     test_group("mg_stiva_catalog");
     var ctx = _mg_ctx_new();
     _mg_route(ctx, "GET", "/v2/_catalog", 200, "{\"repositories\":[\"alpine\",\"nginx\",\"redis\"]}");
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-catalog");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-catalog"));
     var r = stiva_catalog(s, "reg.test");
     assert_neq(r, 0, "catalog returned");
     assert_eq(vec_len(r), 3, "three repositories");
@@ -1074,7 +1074,7 @@ fn _test_mg_stiva_has_signature_artifact_by_id() {
     # would leak this repository's manifest digest to Docker Hub and
     # authenticate there.
     var pctx = _mg_pull_ctx();
-    var s = _mg_stiva(pctx, "/tmp/stiva-mg-verifysig");
+    var s = _mg_stiva(pctx, _tp("stiva-mg-verifysig"));
     var im = stiva_pull(s, "reg.test/library/alpine:latest");
     assert_neq(im, 0, "pulled");
     var id = _img_id(im);
@@ -1106,7 +1106,7 @@ fn _test_mg_pull_index_dedup_by_digest() {
     # (idempotent), which is the property the digest-aware dedup must preserve
     # while still letting genuinely different content coexist.
     var ctx = _mg_pull_ctx();
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-dedup");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-dedup"));
     assert_neq(stiva_pull(s, "reg.test/library/alpine:latest"), 0, "first pull");
     assert_neq(stiva_pull(s, "reg.test/library/alpine:latest"), 0, "second pull");
     var ss: Stiva = s;
@@ -1133,7 +1133,7 @@ fn _mg_mcp_text(r) {
 
 fn _test_mg_mcp_dispatch_unknown_tool() {
     test_group("mg_mcp_dispatch_unknown_tool");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-mcp-unk");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-mcp-unk"));
     var r = mcp_handle_tool(s, "stiva_nope", _mg_mcp_params("{}"));
     assert_eq(mcp_result_success(r), 0, "unknown tool -> failure");
     assert_eq(strstr(_mg_mcp_text(r), "unknown tool") >= 0, 1, "says so");
@@ -1147,7 +1147,7 @@ fn _test_mg_mcp_advertised_but_unavailable() {
     # stiva_run and stiva_exec stay in tool_list(), so a client WILL call them.
     # They must fail with a reason, not silently succeed and not vanish from the
     # advertised schema.
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-mcp-unavail");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-mcp-unavail"));
     var r = mcp_handle_tool(s, "stiva_run", _mg_mcp_params("{\"image\":\"x\"}"));
     assert_eq(mcp_result_success(r), 0, "stiva_run reports unavailable");
     # ⚠ This assertion used to require the word "sandbox_spawn", under the label
@@ -1177,7 +1177,7 @@ fn _test_mg_mcp_advertised_but_unavailable() {
 
 fn _test_mg_mcp_missing_params() {
     test_group("mg_mcp_missing_params");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-mcp-params");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-mcp-params"));
     var e = _mg_mcp_params("{}");
     assert_eq(mcp_result_success(mcp_handle_tool(s, "stiva_pull", e)), 0, "pull needs image");
     assert_eq(mcp_result_success(mcp_handle_tool(s, "stiva_stop", e)), 0, "stop needs id");
@@ -1200,7 +1200,7 @@ fn _test_mg_mcp_build_context_is_confined() {
     assert_eq(_mcp_context_is_confined("../x"), 0, "through the parent");
     assert_eq(_mcp_context_is_confined("a/../.."), 0, "back up");
     assert_eq(_mcp_context_is_confined("a/.."), 0, "any `..` at all");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-mcp-confined");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-mcp-confined"));
     var r = mcp_handle_tool(s, "stiva_build",
       _mg_mcp_params("{\"spec\":\"x\",\"context_dir\":\"/etc\"}"));
     assert_eq(mcp_result_success(r), 0, "the handler refuses");
@@ -1240,8 +1240,8 @@ fn _test_mg_mcp_pull_is_not_read_only() {
 # `mcp_handle_build(s, params)`) is covered too.
 fn _test_mg_mcp_build() {
     test_group("mg_mcp_build");
-    var root = "/tmp/stiva-mg-mcp-build";
-    var ctx = "/tmp/stiva-mg-mcp-build-ctx";
+    var root = _tp("stiva-mg-mcp-build");
+    var ctx = _tp("stiva-mg-mcp-build-ctx");
     _stor_remove_dir_all(ctx);
     var s = _mg_stiva(_mg_ctx_new(), root);
     assert(s != 0, "facade built");
@@ -1290,7 +1290,7 @@ fn _test_mg_mcp_build() {
 fn _test_mg_mcp_pull_and_inspect_image() {
     test_group("mg_mcp_pull_and_inspect_image");
     var ctx = _mg_pull_ctx();
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-mcp-pull");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-mcp-pull"));
     var r = mcp_handle_tool(s, "stiva_pull",
       _mg_mcp_params("{\"image\":\"reg.test/library/alpine:latest\"}"));
     assert_eq(mcp_result_success(r), 1, "pull succeeded");
@@ -1317,7 +1317,7 @@ fn _test_mg_mcp_pull_and_inspect_image() {
 
 fn _test_mg_mcp_ps_shape() {
     test_group("mg_mcp_ps_shape");
-    var s = _mg_stiva(_mg_ctx_new(), "/tmp/stiva-mg-mcp-ps");
+    var s = _mg_stiva(_mg_ctx_new(), _tp("stiva-mg-mcp-ps"));
     var r = mcp_handle_tool(s, "stiva_ps", _mg_mcp_params("{}"));
     assert_eq(mcp_result_success(r), 1, "ps succeeds on an empty store");
     # The key must exist with an empty array, not be omitted — a client reading
@@ -1329,7 +1329,7 @@ fn _test_mg_mcp_ps_shape() {
 fn _test_mg_mcp_resources() {
     test_group("mg_mcp_resources");
     var ctx = _mg_pull_ctx();
-    var s = _mg_stiva(ctx, "/tmp/stiva-mg-mcp-res");
+    var s = _mg_stiva(ctx, _tp("stiva-mg-mcp-res"));
     assert_neq(stiva_pull(s, "reg.test/library/alpine:latest"), 0, "pulled");
 
     var res = mcp_list_resources(s);
@@ -1364,7 +1364,7 @@ fn _test_mg_mcp_resources() {
 # second process (which every CLI invocation is) can only ever see the file.
 
 fn _ev_root() {
-    var root = _rt_cat2("/tmp/stiva-ev-", _rt_int_to_cstr(getpid()));
+    var root = _rt_cat2(_tp("stiva-ev-"), _rt_int_to_cstr(getpid()));
     _stor_remove_dir_all(root);
     sys_mkdir(root, 493);
     return root;
@@ -1447,6 +1447,131 @@ fn _test_ev_rotation() {
     return 0;
 }
 
+# Eight processes append 50 records each to a log that holds `per`, so they keep crossing the
+# threshold together. 400 records make 400 / per full files: a second rotation for one threshold
+# leaves a short one, and a record written through a file that has just been rotated away, or into a
+# new one that others have filled already, leaves a long one.
+fn _ev_rotate_crowd(per) {
+    var root = _ev_root();
+    var live = container_events_path(root);
+    var files = 400 / per;
+    var pids = vec_new();
+    var w = 0;
+    while (w < 8) {
+        var pid = sys_fork();
+        if (pid == 0) {
+            var i = 0;
+            var ok = 0;
+            while (i < 50) {
+                # 19 bytes and the newline.
+                ok = ok + container_events_append_with(root, "{\"n\":\"01234567890\"}", per * 20, files + 20);
+                i = i + 1;
+            }
+            sys_exit_group(ok);
+        }
+        vec_push(pids, pid);
+        w = w + 1;
+    }
+    var status = alloc(8);
+    w = 0;
+    while (w < 8) {
+        sys_waitpid(vec_get(pids, w), status, 0);
+        assert_eq(WEXITSTATUS(load32(status)), 50, "every append reported written");
+        w = w + 1;
+    }
+    var full = 0;
+    if (_ev_count_lines(_ev_read(root)) == per) { full = full + 1; }
+    var buf = alloc(4096);
+    var g = 1;
+    while (g <= files + 20) {
+        var p = _container_rotated_path(live, g);
+        if (file_exists(p) == 1) {
+            var n = file_read_all(p, buf, 4095);
+            store8(buf + n, 0);
+            if (_ev_count_lines(buf) == per) { full = full + 1; }
+        }
+        g = g + 1;
+    }
+    assert_eq(full, files, "every file is full");
+    assert_eq(file_exists(_container_rotated_path(live, files)), 0, "and there is no other");
+    return 0;
+}
+
+fn _test_ev_rotation_concurrent() {
+    test_group("ev_rotation_concurrent");
+    _ev_rotate_crowd(10);
+    # Two records to a file: another process fills the new one before the first has it far more often.
+    _ev_rotate_crowd(2);
+    return 0;
+}
+
+# A rotation that cannot happen, because `.1` is a directory. The event is written all the same, over
+# the limit, and the append ends.
+fn _test_ev_rotation_refused() {
+    test_group("ev_rotation_refused");
+    var root = _ev_root();
+    var live = container_events_path(root);
+    sys_mkdir(_container_rotated_path(live, 1), 493);
+    assert_eq(container_events_append_with(root, "{\"n\":1}", 10, 1), 1, "the first");
+    assert_eq(container_events_append_with(root, "{\"n\":2}", 10, 1), 1, "the second, over the limit");
+    assert_eq(streq(_ev_read(root), "{\"n\":1}\n{\"n\":2}\n"), 1, "both are in the live log");
+    return 0;
+}
+
+# The first event of a log is not a rotation, even when it alone is over the limit.
+fn _test_ev_rotation_first_event_over_limit() {
+    test_group("ev_rotation_first_event_over_limit");
+    var root = _ev_root();
+    var live = container_events_path(root);
+    assert_eq(container_events_append_with(root, "{\"n\":1}", 4, 3), 1, "appended");
+    assert_eq(file_exists(_container_rotated_path(live, 1)), 0, "nothing to rotate yet");
+    assert_eq(container_events_append_with(root, "{\"n\":2}", 4, 3), 1, "appended again");
+    assert_eq(streq(_ev_read(root), "{\"n\":2}\n"), 1, "the live log holds the second");
+    assert_eq(file_exists(_container_rotated_path(live, 1)), 1, "the first was rotated");
+    assert_eq(file_exists(_container_rotated_path(live, 2)), 0, "once");
+    return 0;
+}
+
+# In a child, have the kernel refuse every flock as a mount with no lock service does, and append.
+# Exits with what the append returned, 8 when flock still works, 9 when the filter was refused.
+fn _ev_append_without_flock(root) {
+    var nr = SYS_FLOCK;
+    #ifdef CYRIUS_ARCH_AARCH64
+    nr = 32;                                      # the kernel's own number, which a filter sees
+    #endif
+    var f = alloc(32);
+    # load the number; flock answers ENOLCK (37); anything else is allowed
+    store16(f, 0x20);       store16(f + 2, 0);   store32(f + 4, 0);
+    store16(f + 8, 0x15);   store8(f + 10, 0);   store8(f + 11, 1);   store32(f + 12, nr);
+    store16(f + 16, 0x06);  store16(f + 18, 0);  store32(f + 20, 0x00050025);
+    store16(f + 24, 0x06);  store16(f + 26, 0);  store32(f + 28, 0x7FFF0000);
+    var prog = alloc(16);
+    store64(prog, 4);
+    store64(prog + 8, f);
+    if (syscall(SYS_PRCTL, 38, 1, 0, 0, 0) != 0) { sys_exit_group(9); }          # PR_SET_NO_NEW_PRIVS
+    if (syscall(SYS_PRCTL, 22, 2, prog, 0, 0) != 0) { sys_exit_group(9); }       # PR_SET_SECCOMP
+    var fd = file_open(root, O_RDONLY, 0);
+    if (file_lock(fd) != 0 - 37) { sys_exit_group(8); }
+    sys_exit_group(container_events_append_with(root, "{\"n\":2}", 8388608, 3));
+}
+
+fn _test_ev_append_without_a_lock_service() {
+    test_group("ev_append_without_a_lock_service");
+    var root = _ev_root();
+    assert_eq(container_events_append_with(root, "{\"n\":1}", 8388608, 3), 1, "one with the lock");
+    var pid = sys_fork();
+    if (pid == 0) { _ev_append_without_flock(root); }
+    var status = alloc(8);
+    sys_waitpid(pid, status, 0);
+    if (WEXITSTATUS(load32(status)) == 9) {
+        println("  not checked: this kernel takes no seccomp filter");
+        return 0;
+    }
+    assert_eq(WEXITSTATUS(load32(status)), 1, "one without it is written too");
+    assert_eq(streq(_ev_read(root), "{\"n\":1}\n{\"n\":2}\n"), 1, "and both are there");
+    return 0;
+}
+
 fn _test_ev_rotation_disabled_by_zero() {
     test_group("ev_rotation_disabled_by_zero");
     var root = _ev_root();
@@ -1468,8 +1593,8 @@ fn _test_ev_publish_persists_and_stamps_wall_clock() {
     assert_eq(strstr(body, "\"event\":\"created\"") >= 0, 1, "created recorded");
     assert_eq(strstr(body, "\"exit_code\":7") >= 0, 1, "int-valued event recorded");
 
-    # The timestamp must be WALL CLOCK. clock_now_ms() is monotonic (ns since
-    # boot — lib/chrono.cyr:45) and reads as ~uptime, which would make
+    # The timestamp must be WALL CLOCK. clock_now_ms() is monotonic (since
+    # boot) and reads as ~uptime, which would make
     # `--since $(date +%s)` compare a date against an uptime and silently match
     # nothing. Bound it against clock_epoch_secs to catch that substitution.
     var v = bayan_json_v_parse_buf(body, strstr(body, "\n"));
@@ -1647,15 +1772,12 @@ fn _test_fleet_accel_requirement_gates_placement() {
     # A node with a real GPU profile, and one with none known.
     vec_push(nodes, _fl_node("gpu", 4, 0, FLEET_NODE_READY));
     vec_push(nodes, _fl_node("cpu", 16, 0, FLEET_NODE_READY));
-    # FleetNode.capacity @24 by raw offset — a typed `var n: FleetNode` here
-    # segfaults (cycc struct-id 20/21, per-function-context), same as
-    # _fleet_select_and_reserve in src/fleet.cyr.
+    # FleetNode.capacity @24, and below the constraints' accel_req @32, by offset: a wrong field
+    # read in src/fleet.cyr must not be matched by the same read here.
     var profs = vec_new();
     vec_push(profs, profile_cuda(0, 8589934592));
     fleet_node_capacity_set_accel(load64(vec_get(nodes, 0) + 24), profs);
 
-    # DeploymentConstraints by raw offset: node_labels@0 min_memory_mb@8
-    # min_cpus@16 preferred_nodes@24 accel_req@32 accel_min_chips@40.
     var c = deployment_constraints_default();
     assert_eq(streq(select_migration_target(nodes, 2, c), "cpu"), 1, "REQ_NONE ignores accelerators");
     store64(c + 32, REQ_GPU);
@@ -1694,6 +1816,9 @@ fn _test_fleet_accel_default_is_req_none() {
 # Runs every case in mgmt.tcyr, and returns the failure count as the exit status.
 fn main() {
     alloc_init();
+    _tp_open();
+    _test_image_field_layout();
+    _test_run_field_layout();
     _test_cm_new_empty_and_list();
     _test_cm_persist_reload_roundtrip();
     _test_cm_get_by_id_or_name();
@@ -1762,6 +1887,10 @@ fn main() {
     _test_ev_append_one_line_per_event();
     _test_ev_append_guards();
     _test_ev_rotation();
+    _test_ev_rotation_concurrent();
+    _test_ev_rotation_refused();
+    _test_ev_rotation_first_event_over_limit();
+    _test_ev_append_without_a_lock_service();
     _test_ev_rotation_disabled_by_zero();
     _test_ev_publish_persists_and_stamps_wall_clock();
     _test_ev_survives_container_removal();
@@ -1774,8 +1903,9 @@ fn main() {
     _test_fleet_accel_requirement_gates_placement();
     _test_fleet_unknown_accel_inventory_is_not_satisfying();
     _test_fleet_accel_default_is_req_none();
+    _tp_close();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

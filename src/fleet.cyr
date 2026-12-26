@@ -72,11 +72,9 @@ fn fleet_node_status_name(s) {
 
 # ── FleetNodeCapacity (rust-old: struct NodeCapacity) ───────────────
 # Renamed from the oracle's bare `NodeCapacity`: samay (pulled transitively via
-# kavach ≥ 3.8.0) defines its own `NodeCapacity` — 9 fields / 72 B / 5-arg ctor
-# vs this 4 / 32 B / 4-arg one — and cycc is SILENT on duplicate structs, so the
-# clash surfaces as a bogus parse error in whichever file compiles last. Same
-# `stiva_*`-prefix idiom as stiva_audit_log_new / stiva_port_mapping_new.
-# 4 fields × 8 bytes = 32.
+# kavach ≥ 3.8.0) defines its own `NodeCapacity`, and of two structs with one name cyrius uses the
+# first for every access. Same `stiva_*`-prefix idiom as stiva_audit_log_new /
+# stiva_port_mapping_new. 5 fields × 8 bytes = 40.
 struct FleetNodeCapacity {
     memory_mb;            # u64
     cpus;                 # u32
@@ -107,9 +105,7 @@ fn fleet_node_capacity_new(memory_mb, cpus, max_containers, running_containers) 
 # which is a superset only on the continuous dimensions: it has no
 # `max_containers` (stiva's entire fit test), no node status, no label
 # constraints, and only best-fit-by-utilization against stiva's three
-# strategies. Adopting it would regress three shipped features. Its ledger also
-# leaks — `node_capacity_release` is reached only from `cancel_task`, so a task
-# reaching COMPLETED/FAILED never releases its reservation.
+# strategies. Adopting it would regress three shipped features.
 fn fleet_node_capacity_set_accel(cap, profiles) {
     var c: FleetNodeCapacity = cap;
     c.accel_profiles = profiles;
@@ -268,20 +264,9 @@ fn node_matches_constraints(node, constraints) {
     # A node with NO known profiles fails any non-NONE request. Treating unknown
     # as satisfying would place a GPU workload on a node nobody has inventoried,
     # which is the failure the constraint exists to prevent.
-    # RAW OFFSETS. Typed access to the two fields ADDED here segfaulted at the pin that wrote this,
-    # which was blamed on the cycc struct-id 20/21 miscompile. cyrius 6.6.5's CHANGELOG traces this
-    # site to a guess about aggregate layout instead, fixed there, so the typed form may be safe
-    # again. It stays raw until a test that fails on a silently wrong value says so (see
-    # docs/architecture/001-cycc-struct-id-miscompile.md).
-    #   FleetNodeCapacity:     memory_mb@0 cpus@8 max_containers@16
-    #                          running_containers@24 accel_profiles@32
-    #   DeploymentConstraints: node_labels@0 min_memory_mb@8 min_cpus@16
-    #                          preferred_nodes@24 accel_req@32 accel_min_chips@40
-    var req = load64(constraints + 32);
-    if (req != REQ_NONE) {
-        var prof = load64(n.capacity + 32);
-        if (prof == 0) { return 0; }
-        if (find_satisfying_profile(req, load64(constraints + 40), prof) == 0) { return 0; }
+    if (c.accel_req != REQ_NONE) {
+        if (cap.accel_profiles == 0) { return 0; }
+        if (find_satisfying_profile(c.accel_req, c.accel_min_chips, cap.accel_profiles) == 0) { return 0; }
     }
 
     # CPU constraint.
@@ -710,22 +695,15 @@ fn plan_rollback(nodes, count, constraints) {
 # `running_containers` on the candidate, which is what `free_slots` reads; the
 # node vec is the caller's planning copy, so this is a projection, not a
 # commitment against live state.
-# RAW OFFSETS, not typed struct locals — deliberate, per the cycc struct-id
-# 20/21 workaround this tree carries elsewhere. A `var n: FleetNode = node;`
-# here SEGFAULTS: the bug is per-function-context, so the identical access is
-# fine in `select_migration_target` two functions up and fatal in this one.
-# Verified by bisection — the two tests that reach this function crashed, the
-# two that do not passed.
-#   FleetNode:         id@0 address@8 labels@16 capacity@24 status@32 last_seen@40
-#   FleetNodeCapacity: memory_mb@0 cpus@8 max_containers@16 running_containers@24
 fn _fleet_select_and_reserve(nodes, count, constraints, skip_id) {
     var best = 0;
     var best_slots = 0 - 1;
     var i = 0;
     while (i < count) {
         var node = vec_get(nodes, i);
-        if (_fleet_node_schedulable(load64(node + 32)) == 1) {
-            if (streq(load64(node), skip_id) == 0) {
+        var n: FleetNode = node;
+        if (_fleet_node_schedulable(n.status) == 1) {
+            if (streq(n.id, skip_id) == 0) {
                 if (node_matches_constraints(node, constraints) == 1) {
                     var fs = free_slots(node);
                     if (fs > 0) {
@@ -737,7 +715,8 @@ fn _fleet_select_and_reserve(nodes, count, constraints, skip_id) {
         i = i + 1;
     }
     if (best == 0) { return 0; }
-    var bcap = load64(best + 24);
-    store64(bcap + 24, load64(bcap + 24) + 1);
-    return load64(best);
+    var b: FleetNode = best;
+    var bcap: FleetNodeCapacity = b.capacity;
+    bcap.running_containers = bcap.running_containers + 1;
+    return b.id;
 }

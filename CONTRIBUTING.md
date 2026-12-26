@@ -16,7 +16,7 @@ parity oracle; do not edit it.
 
 ## Prerequisites
 
-- The **Cyrius toolchain** (`cyrius`), pinned to **6.7.18** (see `cyrius.cyml`).
+- The **Cyrius toolchain** (`cyrius`), pinned to **6.7.24** (see `cyrius.cyml`).
 - Nothing else. AGNOS dependencies are resolved **by git tag** from
   `[deps.*]` in `cyrius.cyml` — `kavach`, `majra`, `nein`, `bote-core`,
   `cmdit`, `samay`, `ai-hwaccel`, `sakshi`, `libro` — so `cyrius deps` works on a
@@ -73,13 +73,9 @@ compare the bodies before calling it benign.
   registration order and the dispatch table is indexed by it, so inserting a verb anywhere
   but the **end** of `src/main.cyr` silently renumbers every verb after it. `cli-smoke.sh` is
   what catches this.
-- **The cycc struct-id ↔ SIMD-sentinel miscompile was last verified live at 6.4.78 and has
-  not been re-verified at the 6.7.18 pin — assume live.** A typed
-  `var x: T = p; x.field` can read garbage **silently**, and it varies per function *and* per
-  compilation unit. The raw-offset accessors in hot paths (`_img_id`, `_layer_digest`,
-  `load64(p + N)`, …) are deliberate workarounds — do not "clean them up". When a test needs
-  to verify a struct field, reconstruct the value from a second source rather than reading it
-  back the way the code under test does; the naive read matches the garbage and passes.
+- **A test that reads a value back the way the code does matches the code's mistake.** Rebuild the
+  expected value from a second source. A compiler fault once made typed field reads wrong here in
+  silence, under a green suite, and `tests/field_layout.cyr` is what would catch that one again.
 
 ## Scripts
 

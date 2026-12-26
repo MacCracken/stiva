@@ -4,7 +4,7 @@ This guide covers installing stiva, getting images, running containers, basic ne
 
 ## Installation
 
-Build from source with the cyrius toolchain (pin 6.7.18):
+Build from source with the cyrius toolchain (pin 6.7.24):
 
 ```bash
 cyrius deps
@@ -45,11 +45,17 @@ Detached:
 stiva run -d docker.io/library/alpine:3.19 /bin/sleep 3600   # prints the container id and returns
 ```
 
+It prints an id and exits 0 for a payload that could not start, too. `stiva wait <id>` then has its exit
+code, and `stiva logs <id>` what runc said.
+
+`stop` sends SIGTERM and waits 10 s before SIGKILL. A payload with no handler for it, like this
+`sleep`, takes the whole 10 s: it is pid 1 in its container, and the kernel drops the signal.
+
 A container runs what its image says, so `stiva run alpine:3.19` needs no command, and an argument
 replaces the image's `Cmd`, not its `Entrypoint`. A name resolves in one way everywhere: `alpine:3.19`
 is `docker.io/library/alpine:3.19` when you have it, and otherwise `local/alpine:3.19`.
 
-⚠ An image's `User` is not applied yet, so every container runs as root (roadmap v3.2.2). A foreground
+⚠ An image's `User` is not applied yet, so every container runs as root (roadmap v3.2.3). A foreground
 container's output is scanned: what the scan flags is printed with a warning on stderr, and a
 credential it knows is replaced with `[REDACTED:…]` (see `docs/guides/security.md`).
 
@@ -58,9 +64,8 @@ The complete set of flags `run` accepts is `--name`, `--backend`, `-w/--workdir`
 
 > **Not yet wired.** Environment variables (`-e`), port mapping (`-p`), volumes (`-v`) and
 > secrets are **not** accepted by `run`, and passing them is a usage error, not a silent
-> no-op. All are roadmap v3.2.2. To set an environment variable today, use `stiva exec -e K=V`
-> against a running container. A `Stivafile` `env` step is recorded in the image, but nothing reads
-> it when a container starts.
+> no-op. All are roadmap v3.2.3. To set an environment variable today, put an `env` step in the
+> image's `Stivafile`, or use `stiva exec -e K=V` against a running container.
 
 ## Working Inside a Container
 
@@ -149,7 +154,7 @@ Stiva has no daemon, so `cron check` is what makes jobs fire. See
 ## Cleanup
 
 ```bash
-stiva stop <id>       # graceful stop (SIGTERM then SIGKILL)
+stiva stop <id>       # graceful stop (SIGTERM, then SIGKILL after 10 s)
 stiva rm <id>         # remove a stopped container
 stiva rmi docker.io/library/alpine:3.19 # remove an image
 stiva gc              # garbage-collect unreferenced blobs
